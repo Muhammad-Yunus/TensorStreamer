@@ -4,7 +4,6 @@
 
 **Node-Based Visual IDE for NVIDIA CUDA, TensorRT, and DeepStream Pipelines**
 
-[![Version](https://img.shields.io/badge/version-v2.4.0-0078D4?style=flat-square)](./package.json)
 [![TypeScript](https://img.shields.io/badge/TypeScript-7.0-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![React](https://img.shields.io/badge/React-19-0078D4?style=flat-square&logo=react&logoColor=white)](https://react.dev/)
 [![Express](https://img.shields.io/badge/Express-4.21-1E293B?style=flat-square&logo=express&logoColor=white)](https://expressjs.com/)
