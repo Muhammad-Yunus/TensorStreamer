@@ -4,7 +4,12 @@ import path from 'path';
 import readline from 'readline';
 import { rustfsService } from './rustfs.ts';
 import { store } from './store.ts';
-import type { NsightStreamEvent, TelemetrySnapshot, WorkerCapabilities } from '../src/types/studio.ts';
+import type {
+  NsightStreamEvent,
+  RtspEgressStatus,
+  TelemetrySnapshot,
+  WorkerCapabilities,
+} from '../src/types/studio.ts';
 
 type BroadcastFn = (type: string, payload: unknown) => void;
 
@@ -53,9 +58,14 @@ class InternalWorkerManager {
   private pendingInspect = new Map<string, PendingRequest<ModelInspectResult>>();
   private shuttingDown = false;
   private profilingActive = true;
+  private rtspEgress: RtspEgressStatus | null = null;
 
   setBroadcaster(fn: BroadcastFn): void {
     this.broadcast = fn;
+  }
+
+  getRtspEgress(): RtspEgressStatus | null {
+    return this.rtspEgress;
   }
 
   isProfilingActive(): boolean {
@@ -102,6 +112,8 @@ class InternalWorkerManager {
 
       child.on('exit', (code, signal) => {
         this.proc = null;
+        this.rtspEgress = null;
+        this.broadcast('RTSP_EGRESS_STATUS', null);
         const updated = store.updateWorker({
           pid: null,
           status: 'offline',
@@ -357,6 +369,10 @@ class InternalWorkerManager {
           this.pendingNsight.delete(res.requestId);
           pending.resolve(res);
         }
+      } else if (msg.type === 'RTSP_EGRESS_STATUS') {
+        const status = p as unknown as RtspEgressStatus;
+        this.rtspEgress = status;
+        this.broadcast('RTSP_EGRESS_STATUS', status);
       } else if (msg.type === 'MODEL_INSPECT_RESULT') {
         const res = p as unknown as ModelInspectResult;
         const pending = this.pendingInspect.get(res.requestId);

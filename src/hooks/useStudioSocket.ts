@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type {
+  RtspEgressStatus,
   SystemLogEntry,
   SystemStatusInfo,
   TelemetrySnapshot,
@@ -25,6 +26,7 @@ export function useStudioSocket(authToken: string | null) {
   const [liveProfiling, setLiveProfiling] = useState(true);
   const [systemStatus, setSystemStatus] = useState<SystemStatusInfo | null>(null);
   const [buildProgress, setBuildProgress] = useState<BuildProgressEvent | null>(null);
+  const [rtspEgress, setRtspEgress] = useState<RtspEgressStatus | null>(null);
   const [connected, setConnected] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
 
@@ -34,6 +36,7 @@ export function useStudioSocket(authToken: string | null) {
       setTelemetry(null);
       setLogs([]);
       setSystemStatus(null);
+      setRtspEgress(null);
       setConnected(false);
       wsRef.current?.close();
       wsRef.current = null;
@@ -64,12 +67,14 @@ export function useStudioSocket(authToken: string | null) {
               logs: SystemLogEntry[];
               liveProfiling: boolean;
               systemStatus: SystemStatusInfo;
+              rtspEgress?: RtspEgressStatus | null;
             };
             setWorker(init.worker);
             setTelemetry(init.telemetry);
             setLogs(init.logs);
             setLiveProfiling(init.liveProfiling);
             setSystemStatus(init.systemStatus);
+            setRtspEgress(init.rtspEgress ?? null);
           } else if (msg.type === 'TELEMETRY_TICK') {
             const snap = msg.payload as TelemetrySnapshot;
             setTelemetry(snap);
@@ -89,6 +94,8 @@ export function useStudioSocket(authToken: string | null) {
             setLogs((prev) => [entry, ...prev].slice(0, 250));
           } else if (msg.type === 'BUILD_TRT_PROGRESS') {
             setBuildProgress(msg.payload as BuildProgressEvent);
+          } else if (msg.type === 'RTSP_EGRESS_STATUS') {
+            setRtspEgress((msg.payload as RtspEgressStatus | null) ?? null);
           } else if (msg.type === 'PROFILING_STATE') {
             const p = msg.payload as { liveProfiling: boolean };
             setLiveProfiling(p.liveProfiling);
@@ -123,6 +130,7 @@ export function useStudioSocket(authToken: string | null) {
     setLiveProfiling,
     systemStatus,
     buildProgress,
+    rtspEgress,
     connected,
   };
 }

@@ -42,8 +42,16 @@ export default function App() {
   const [triggerBuildSignal, setTriggerBuildSignal] = useState(0);
   const [bannerError, setBannerError] = useState<string | null>(null);
 
-  const { worker, telemetry, logs, liveProfiling, setLiveProfiling, systemStatus, buildProgress } =
-    useStudioSocket(authToken);
+  const {
+    worker,
+    telemetry,
+    logs,
+    liveProfiling,
+    setLiveProfiling,
+    systemStatus,
+    buildProgress,
+    rtspEgress,
+  } = useStudioSocket(authToken);
 
   const handleLogout = useCallback(async () => {
     const tokenSnapshot = authToken;
@@ -444,6 +452,9 @@ export default function App() {
               authFetch={authFetch}
               telemetry={telemetry}
               logs={logs}
+              worker={worker}
+              rtspEgress={rtspEgress}
+              isPipelineRunning={isPipelineRunning}
             />
           )}
 

@@ -94,6 +94,10 @@ export interface PipelineNodeData extends Record<string, unknown> {
     dynamicShapes?: string;
     calibrationCache?: boolean;
     brokerTopic?: string;
+    rtspBindHost?: string;
+    rtspPort?: number;
+    rtspMountPath?: string;
+    rtspProtocol?: string;
   };
   streamStats?: {
     priority: string;
@@ -109,6 +113,20 @@ export interface PipelineNodeData extends Record<string, unknown> {
     avgLatencyMs: number | null;
     p99LatencyMs: number | null;
   };
+}
+
+export interface RtspEgressStatus {
+  workspaceId: string;
+  active: boolean;
+  backend: 'gst-rtsp-server' | 'unavailable' | 'idle';
+  bindHost: string;
+  port: number;
+  mountPath: string;
+  rtspUrl: string;
+  codec: string;
+  bitrate: string;
+  clientCommand: string;
+  message: string;
 }
 
 export interface PipelineEdgeData extends Record<string, unknown> {

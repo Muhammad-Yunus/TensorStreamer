@@ -20,12 +20,15 @@ import {
 } from '@xyflow/react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
   Code2,
+  Copy,
+  Globe,
   Play,
   Save,
   Search,
@@ -44,8 +47,10 @@ import { getNodeCanvasIcon, LIBRARY_ITEMS, type LibraryTemplate } from './NodeLi
 import type {
   PipelineEdgeData,
   PipelineNodeData,
+  RtspEgressStatus,
   SystemLogEntry,
   TelemetrySnapshot,
+  WorkerInfo,
   WorkspaceItem,
 } from '../types/studio';
 
@@ -56,6 +61,9 @@ interface NodeEditorViewProps {
   authFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   telemetry: TelemetrySnapshot | null;
   logs: SystemLogEntry[];
+  worker?: WorkerInfo | null;
+  rtspEgress?: RtspEgressStatus | null;
+  isPipelineRunning?: boolean;
 }
 
 const DEFAULT_CU_TEMPLATE = `extern "C" __global__
@@ -320,9 +328,13 @@ export const NodeEditorView: React.FC<NodeEditorViewProps> = ({
   authFetch,
   telemetry,
   logs,
+  worker,
+  rtspEgress,
+  isPipelineRunning = false,
 }) => {
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<PipelineNodeData>>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge<PipelineEdgeData>>([]);
+  const [copiedRtsp, setCopiedRtsp] = useState(false);
 
   useEffect(() => {
     if (!workspace) {
@@ -1206,6 +1218,199 @@ export const NodeEditorView: React.FC<NodeEditorViewProps> = ({
                             )}
                           </div>
                         )}
+
+                        {(selectedNode.data.templateId === 'lib-sink-rtsp' ||
+                          (selectedNode.data.category === 'sink' &&
+                            selectedNode.data.label.toLowerCase().includes('rtsp'))) &&
+                          (() => {
+                            const bindHost =
+                              selectedNode.data.params.rtspBindHost ?? '0.0.0.0';
+                            const rtspPort = selectedNode.data.params.rtspPort ?? 8554;
+                            const rawMount =
+                              selectedNode.data.params.rtspMountPath ?? '/tensorstreamer/live';
+                            const mountPath = rawMount.startsWith('/')
+                              ? rawMount
+                              : `/${rawMount}`;
+                            const rtspProto =
+                              selectedNode.data.params.rtspProtocol ?? 'RTSP (TCP/UDP)';
+                            const liveMatchesWs =
+                              rtspEgress && rtspEgress.workspaceId === workspace.id;
+                            const displayHost =
+                              bindHost && bindHost !== '0.0.0.0' && bindHost !== '::'
+                                ? bindHost
+                                : liveMatchesWs && rtspEgress.rtspUrl
+                                  ? (() => {
+                                      try {
+                                        return new URL(rtspEgress.rtspUrl).hostname;
+                                      } catch {
+                                        return window.location.hostname || '127.0.0.1';
+                                      }
+                                    })()
+                                  : window.location.hostname || '127.0.0.1';
+                            const fullRtspUrl = `rtsp://${displayHost}:${rtspPort}${mountPath}`;
+                            const isBoundLive = Boolean(liveMatchesWs && rtspEgress?.active);
+                            const isUnavailable = Boolean(
+                              liveMatchesWs && rtspEgress?.backend === 'unavailable',
+                            );
+
+                            return (
+                              <div className="bg-[#FFFFFF] border border-[#CBD5E1] rounded-md p-2.5 space-y-2.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[11px] font-semibold text-[#0F1115] flex items-center gap-1.5">
+                                    <Globe className="w-3.5 h-3.5 text-[#0078D4]" />
+                                    <span>RTSP Egress Server Endpoint</span>
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono border ${
+                                      isBoundLive
+                                        ? 'bg-[#E6F4EA] border-[#107C41]/40 text-[#107C41]'
+                                        : isUnavailable
+                                          ? 'bg-[#FFF4CE] border-[#D83B01]/40 text-[#D83B01]'
+                                          : 'bg-[#EDF2F7] border-[#CBD5E1] text-[#5C6A79]'
+                                    }`}
+                                  >
+                                    {isBoundLive
+                                      ? 'Listening'
+                                      : isUnavailable
+                                        ? 'Host Plugin Missing'
+                                        : isPipelineRunning
+                                          ? 'Starting...'
+                                          : 'Idle'}
+                                  </span>
+                                </div>
+
+                                <div className="grid grid-cols-3 gap-2">
+                                  <div className="col-span-2">
+                                    <label className="block text-[10.5px] font-medium text-[#5C6A79] mb-1">
+                                      Bind Host / IP
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={bindHost}
+                                      onChange={(e) =>
+                                        updateSelectedNodeParam('rtspBindHost', e.target.value)
+                                      }
+                                      onBlur={() => persistGraph(nodes, edges)}
+                                      placeholder="0.0.0.0"
+                                      className="w-full h-7 px-2 bg-[#EDF2F7] border border-[#CBD5E1] rounded font-mono text-[11px] text-[#0F1115] focus:outline-none focus:bg-[#FFFFFF] focus:border-[#0078D4]"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10.5px] font-medium text-[#5C6A79] mb-1">
+                                      Port
+                                    </label>
+                                    <input
+                                      type="number"
+                                      min={1024}
+                                      max={65535}
+                                      value={rtspPort}
+                                      onChange={(e) =>
+                                        updateSelectedNodeParam(
+                                          'rtspPort',
+                                          Number(e.target.value) || 8554,
+                                        )
+                                      }
+                                      onBlur={() => persistGraph(nodes, edges)}
+                                      className="w-full h-7 px-2 bg-[#EDF2F7] border border-[#CBD5E1] rounded font-mono tabular-nums text-[11px] text-[#0F1115] focus:outline-none focus:bg-[#FFFFFF] focus:border-[#0078D4]"
+                                    />
+                                  </div>
+                                </div>
+
+                                <div className="grid grid-cols-2 gap-2">
+                                  <div>
+                                    <label className="block text-[10.5px] font-medium text-[#5C6A79] mb-1">
+                                      Mount Path
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={rawMount}
+                                      onChange={(e) =>
+                                        updateSelectedNodeParam('rtspMountPath', e.target.value)
+                                      }
+                                      onBlur={() => persistGraph(nodes, edges)}
+                                      placeholder="/tensorstreamer/live"
+                                      className="w-full h-7 px-2 bg-[#EDF2F7] border border-[#CBD5E1] rounded font-mono text-[11px] text-[#0F1115] focus:outline-none focus:bg-[#FFFFFF] focus:border-[#0078D4]"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10.5px] font-medium text-[#5C6A79] mb-1">
+                                      Transport
+                                    </label>
+                                    <select
+                                      value={rtspProto}
+                                      onChange={(e) =>
+                                        updateSelectedNodeParam(
+                                          'rtspProtocol',
+                                          e.target.value,
+                                          true,
+                                        )
+                                      }
+                                      className="w-full h-7 px-1.5 bg-[#EDF2F7] border border-[#CBD5E1] rounded text-[11px] text-[#0F1115] focus:outline-none focus:bg-[#FFFFFF] focus:border-[#0078D4]"
+                                    >
+                                      <option value="RTSP (TCP/UDP)">RTSP (TCP/UDP)</option>
+                                      <option value="RTSP over TCP">RTSP over TCP</option>
+                                    </select>
+                                  </div>
+                                </div>
+
+                                <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded p-2 space-y-1.5">
+                                  <div className="flex items-center justify-between gap-1">
+                                    <span className="text-[10px] font-mono text-[#5C6A79]">
+                                      CLIENT PLAYBACK URL
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        void navigator.clipboard.writeText(fullRtspUrl);
+                                        setCopiedRtsp(true);
+                                        setTimeout(() => setCopiedRtsp(false), 1500);
+                                      }}
+                                      className="text-[10px] font-mono text-[#0078D4] hover:underline flex items-center gap-1"
+                                    >
+                                      {copiedRtsp ? (
+                                        <>
+                                          <Check className="w-3 h-3" />
+                                          <span>Copied</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="w-3 h-3" />
+                                          <span>Copy URL</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                  <div className="font-mono text-[10.5px] text-[#0F1115] break-all select-all">
+                                    {fullRtspUrl}
+                                  </div>
+                                  <div className="text-[10px] font-mono text-[#5C6A79] break-all">
+                                    CLI: ffplay -rtsp_transport tcp {fullRtspUrl}
+                                  </div>
+                                  {liveMatchesWs && rtspEgress?.message ? (
+                                    <div
+                                      className={`text-[10px] font-mono leading-snug ${
+                                        isBoundLive ? 'text-[#107C41]' : 'text-[#D83B01]'
+                                      }`}
+                                    >
+                                      {rtspEgress.message}
+                                    </div>
+                                  ) : !worker?.capabilities.deepstream ? (
+                                    <div className="text-[10px] font-mono text-[#D83B01] leading-snug">
+                                      Requires GstRtspServer-1.0 / DeepStream on the GPU host + TCP
+                                      port {rtspPort} reachable from your RTSP client (VLC /
+                                      ffplay).
+                                    </div>
+                                  ) : (
+                                    <div className="text-[10px] font-mono text-[#5C6A79] leading-snug">
+                                      Click Run Pipeline to bind GstRtspServer on {bindHost}:
+                                      {rtspPort}
+                                      {mountPath}.
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })()}
 
                         {selectedNode.data.params.brokerTopic !== undefined && (
                           <div>

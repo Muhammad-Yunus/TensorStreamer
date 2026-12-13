@@ -285,6 +285,7 @@ clientWss.on('connection', (ws) => {
               logs: logs.slice(0, 60),
               liveProfiling: workerManager.isProfilingActive(),
               systemStatus: store.getSystemStatus(),
+              rtspEgress: workerManager.getRtspEgress(),
             },
           }),
         );

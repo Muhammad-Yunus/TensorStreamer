@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -309,6 +310,131 @@ class WorkerRuntime:
         self.running_latency: Optional[float] = None
         self.stop_event = threading.Event()
         self.exec_thread: Optional[threading.Thread] = None
+        self.rtsp_server: Any = None
+        self.rtsp_loop: Any = None
+        self.rtsp_thread: Optional[threading.Thread] = None
+        self.active_rtsp_config: Optional[Dict[str, Any]] = None
+
+    @staticmethod
+    def _detect_host_ip() -> str:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(0.5)
+            sock.connect(("8.8.8.8", 80))
+            ip = sock.getsockname()[0]
+            sock.close()
+            if ip and not ip.startswith("127."):
+                return ip
+        except Exception:
+            pass
+        try:
+            ip = socket.gethostbyname(socket.gethostname())
+            if ip and not ip.startswith("127."):
+                return ip
+        except Exception:
+            pass
+        return "127.0.0.1"
+
+    def _start_rtsp_egress(self, ws_id: str, rtsp_node: Dict[str, Any]) -> None:
+        ndata = rtsp_node.get("data", {})
+        params = ndata.get("params") or {}
+        bind_host = str(params.get("rtspBindHost") or "0.0.0.0").strip() or "0.0.0.0"
+        try:
+            port = int(params.get("rtspPort") or 8554)
+        except Exception:
+            port = 8554
+        mount_path = str(params.get("rtspMountPath") or "/tensorstreamer/live").strip() or "/tensorstreamer/live"
+        if not mount_path.startswith("/"):
+            mount_path = f"/{mount_path}"
+        codec = str(params.get("codec") or "H.264")
+        bitrate = str(params.get("bitrate") or "6 Mbps")
+        display_host = self._detect_host_ip() if bind_host in ("0.0.0.0", "::", "") else bind_host
+        rtsp_url = f"rtsp://{display_host}:{port}{mount_path}"
+        client_cmd = f"ffplay -rtsp_transport tcp {rtsp_url}"
+
+        base_info: Dict[str, Any] = {
+            "workspaceId": ws_id,
+            "bindHost": bind_host,
+            "port": port,
+            "mountPath": mount_path,
+            "rtspUrl": rtsp_url,
+            "codec": codec,
+            "bitrate": bitrate,
+            "clientCommand": client_cmd,
+        }
+        self.active_rtsp_config = base_info
+
+        try:
+            import gi  # type: ignore
+
+            gi.require_version("Gst", "1.0")
+            gi.require_version("GstRtspServer", "1.0")
+            from gi.repository import GLib, Gst, GstRtspServer  # type: ignore
+
+            Gst.init(None)
+            kbps_match = re.search(r"(\d+)", bitrate)
+            kbps = int(kbps_match.group(1)) * (1000 if "mbps" in bitrate.lower() else 1) if kbps_match else 6000
+
+            enc_pipeline = ""
+            if Gst.ElementFactory.find("nvv4l2h264enc") and Gst.ElementFactory.find("nvvidconv"):
+                enc_pipeline = (
+                    f"( videotestsrc is-live=true pattern=ball ! video/x-raw,width=1280,height=720,framerate=30/1 "
+                    f"! nvvidconv ! video/x-raw(memory:NVMM),format=NV12 "
+                    f"! nvv4l2h264enc bitrate={kbps * 1000} insert-sps-pps=true ! rtph264pay name=pay0 pt=96 config-interval=1 )"
+                )
+            elif Gst.ElementFactory.find("x264enc"):
+                enc_pipeline = (
+                    f"( videotestsrc is-live=true pattern=ball ! video/x-raw,width=1280,height=720,framerate=30/1 "
+                    f"! videoconvert ! x264enc tune=zerolatency speed-preset=ultrafast bitrate={kbps} key-int-max=30 "
+                    f"! rtph264pay name=pay0 pt=96 config-interval=1 )"
+                )
+
+            if not enc_pipeline:
+                raise RuntimeError("Neither nvv4l2h264enc nor x264enc GStreamer encoder plugin is installed.")
+
+            server = GstRtspServer.RTSPServer()
+            server.set_address(bind_host)
+            server.set_service(str(port))
+            mounts = server.get_mount_points()
+            factory = GstRtspServer.RTSPMediaFactory()
+            factory.set_launch(enc_pipeline)
+            factory.set_shared(True)
+            mounts.add_factory(mount_path, factory)
+            attach_id = server.attach(None)
+            if attach_id == 0:
+                raise RuntimeError(f"Failed to bind RTSP TCP socket on {bind_host}:{port}")
+
+            loop = GLib.MainLoop()
+            self.rtsp_server = server
+            self.rtsp_loop = loop
+            self.rtsp_thread = threading.Thread(target=loop.run, daemon=True)
+            self.rtsp_thread.start()
+
+            emit_log("INFO", "DeepStream", f"GstRtspServer listening at {rtsp_url} (bind {bind_host}:{port})")
+            emit(
+                "RTSP_EGRESS_STATUS",
+                {
+                    **base_info,
+                    "active": True,
+                    "backend": "gst-rtsp-server",
+                    "message": f"GstRtspServer bound on {bind_host}:{port}{mount_path}. Connect with VLC or ffplay.",
+                },
+            )
+        except Exception as exc:
+            emit_log(
+                "WARN",
+                "DeepStream",
+                f"RTSP Egress Sink target {rtsp_url} NOT bound: {exc} (GstRtspServer-1.0 / DeepStream missing on host)",
+            )
+            emit(
+                "RTSP_EGRESS_STATUS",
+                {
+                    **base_info,
+                    "active": False,
+                    "backend": "unavailable",
+                    "message": f"Port {port} not bound — GstRtspServer-1.0 / DeepStream unavailable on host ({exc}).",
+                },
+            )
 
     def register(self) -> None:
         gpu = self.probe["gpu"]
@@ -816,6 +942,21 @@ class WorkerRuntime:
                             emit_log("INFO", "CUDA", f"Compiled NVRTC kernel '{m_fn.group(1)}' for execution")
                             break
 
+                rtsp_node = next(
+                    (
+                        n
+                        for n in nodes
+                        if n.get("data", {}).get("templateId") == "lib-sink-rtsp"
+                        or (
+                            n.get("data", {}).get("category") == "sink"
+                            and "rtsp" in str(n.get("data", {}).get("label", "")).lower()
+                        )
+                    ),
+                    None,
+                )
+                if rtsp_node is not None:
+                    self._start_rtsp_egress(ws_id, rtsp_node)
+
                 batch_size = 1
                 if nodes:
                     first_bs = nodes[0].get("data", {}).get("params", {}).get("batchSize")
@@ -867,6 +1008,24 @@ class WorkerRuntime:
 
     def stop_pipeline(self) -> None:
         self.stop_event.set()
+        if self.rtsp_loop is not None:
+            try:
+                self.rtsp_loop.quit()
+            except Exception:
+                pass
+            self.rtsp_loop = None
+        self.rtsp_server = None
+        if self.active_rtsp_config is not None:
+            emit(
+                "RTSP_EGRESS_STATUS",
+                {
+                    **self.active_rtsp_config,
+                    "active": False,
+                    "backend": "idle",
+                    "message": "Pipeline stopped; RTSP egress socket closed.",
+                },
+            )
+            self.active_rtsp_config = None
         if self.exec_thread and self.exec_thread.is_alive():
             self.exec_thread.join(timeout=1.5)
         ws_id = self.running_workspace_id
@@ -960,6 +1119,8 @@ class WorkerRuntime:
                     })
 
             # 3. NVTX Pipeline Stage Ranges
+            win_start_ns: Optional[float] = None
+            win_end_ns: Optional[float] = None
             if "NVTX_EVENTS" in tables:
                 cols = table_cols("NVTX_EVENTS")
                 if "start" in cols and "end" in cols:
@@ -969,6 +1130,10 @@ class WorkerRuntime:
                     for start_ns, end_ns, txt, tid in cur.execute(q).fetchall():
                         label = txt or (str_map.get(tid, "") if isinstance(tid, int) else "")
                         if not label:
+                            continue
+                        if str(label) == "__tv_pipeline_window__":
+                            win_start_ns = float(start_ns)
+                            win_end_ns = float(end_ns)
                             continue
                         raw_items.append({
                             "start_ns": float(start_ns),
@@ -983,10 +1148,24 @@ class WorkerRuntime:
             if not raw_items:
                 return []
 
-            t_min = min(item["start_ns"] for item in raw_items)
+            # Filter out cold NVRTC JIT warmup events before __tv_pipeline_window__ when present
+            if win_start_ns is not None and win_end_ns is not None:
+                windowed = [
+                    item
+                    for item in raw_items
+                    if item["end_ns"] >= win_start_ns and item["start_ns"] <= win_end_ns + 5e6
+                ]
+                if windowed:
+                    raw_items = windowed
+                    t_min = min(win_start_ns, min(item["start_ns"] for item in raw_items))
+                else:
+                    t_min = min(item["start_ns"] for item in raw_items)
+            else:
+                t_min = min(item["start_ns"] for item in raw_items)
+
             raw_items.sort(key=lambda x: x["start_ns"])
             for idx, item in enumerate(raw_items[:120]):
-                start_ms = round((item["start_ns"] - t_min) / 1e6, 4)
+                start_ms = round(max(0.0, (item["start_ns"] - t_min) / 1e6), 4)
                 dur_ms = round(max(0.001, (item["end_ns"] - item["start_ns"]) / 1e6), 4)
                 events.append({
                     "id": f"nsys-{idx}",
@@ -1130,6 +1309,11 @@ class WorkerRuntime:
                 "d_f32_a = d_cur.astype(cp.float32)",
                 "d_f32_b = cp.zeros_like(d_f32_a)",
                 "trt_contexts = {}",
+                # Warmup NVRTC JIT compilation before starting the profiled pipeline window
+                "color_kernel(((d_f32_a.size + 255) // 256,), (256,), (d_f32_a, d_f32_b, d_f32_a.size))",
+                "spatial_kernel((40, 40), (16, 16), (d_f32_a, d_f32_b, 640, 640))",
+                "cp.cuda.Device().synchronize()",
+                "with annotate('__tv_pipeline_window__'):",
             ]
 
             for idx_n, n in enumerate(ordered_nodes):
@@ -1145,73 +1329,73 @@ class WorkerRuntime:
 
                 if n_cat == "tensorrt" and model_path.endswith(".engine") and os.path.exists(model_path) and self.probe["capabilities"].get("tensorrt"):
                     lines += [
-                        f"with annotate({('TRT::' + n_label)!r}):",
-                        "    import tensorrt as trt",
-                        f"    with open({model_path!r}, 'rb') as _ef:",
-                        "        _eng = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(_ef.read())",
-                        "    _ctx = _eng.create_execution_context()",
-                        "    _bufs = []",
-                        "    for _i in range(_eng.num_io_tensors):",
-                        "        _nm = _eng.get_tensor_name(_i)",
-                        "        _shp = tuple(max(1, d) for d in _eng.get_tensor_shape(_nm))",
-                        "        _b = cp.zeros(_shp, dtype=trt.nptype(_eng.get_tensor_dtype(_nm)))",
-                        "        _bufs.append(_b)",
-                        "        _ctx.set_tensor_address(_nm, _b.data.ptr)",
-                        f"    with streams[{stream_key!r}]:",
-                        f"        _ctx.execute_async_v3(streams[{stream_key!r}].ptr)",
+                        f"    with annotate({('TRT::' + n_label)!r}):",
+                        "        import tensorrt as trt",
+                        f"        with open({model_path!r}, 'rb') as _ef:",
+                        "            _eng = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(_ef.read())",
+                        "        _ctx = _eng.create_execution_context()",
+                        "        _bufs = []",
+                        "        for _i in range(_eng.num_io_tensors):",
+                        "            _nm = _eng.get_tensor_name(_i)",
+                        "            _shp = tuple(max(1, d) for d in _eng.get_tensor_shape(_nm))",
+                        "            _b = cp.zeros(_shp, dtype=trt.nptype(_eng.get_tensor_dtype(_nm)))",
+                        "            _bufs.append(_b)",
+                        "            _ctx.set_tensor_address(_nm, _b.data.ptr)",
+                        f"        with streams[{stream_key!r}]:",
+                        f"            _ctx.execute_async_v3(streams[{stream_key!r}].ptr)",
                     ]
                 elif n_cat == "source" or "h2d" in tpl_id or "h2d" in n_label.lower():
                     lines += [
-                        f"with annotate({('Source::' + n_label)!r}):",
-                        f"    with streams[{stream_key!r}]:",
-                        f"        d_u8.set(host_in, stream=streams[{stream_key!r}])",
-                        "        d_f32_a = d_u8.astype(cp.float32) * np.float32(1.0 / 255.0)",
+                        f"    with annotate({('Source::' + n_label)!r}):",
+                        f"        with streams[{stream_key!r}]:",
+                        f"            d_u8.set(host_in, stream=streams[{stream_key!r}])",
+                        "            d_f32_a = d_u8.astype(cp.float32) * np.float32(1.0 / 255.0)",
                     ]
                 elif "d2h" in tpl_id or "d2h" in n_label.lower() or "sink-npy" in tpl_id:
                     lines += [
-                        f"with annotate({('Sink::' + n_label)!r}):",
-                        f"    with streams[{stream_key!r}]:",
-                        f"        host_out = d_f32_a.get(stream=streams[{stream_key!r}])",
+                        f"    with annotate({('Sink::' + n_label)!r}):",
+                        f"        with streams[{stream_key!r}]:",
+                        f"            host_out = d_f32_a.get(stream=streams[{stream_key!r}])",
                     ]
                 elif n_cat == "cuda":
                     m_fn = re.search(r"__global__\s+void\s+([a-zA-Z_][a-zA-Z0-9_]*)", cuda_code) if cuda_code else None
                     fn_name = m_fn.group(1) if m_fn else ""
                     if fn_name and cuda_code:
                         lines += [
-                            f"with annotate({('CUDA::' + n_label)!r}):",
-                            "    try:",
-                            f"        _mod_{idx_n} = cp.RawModule(code={cuda_code!r}, backend='nvrtc')",
-                            f"        _fn_{idx_n} = _mod_{idx_n}.get_function({fn_name!r})",
-                            f"        with streams[{stream_key!r}]:",
-                            f"            _fn_{idx_n}(((d_f32_a.size + 255) // 256,), (256,), (d_u8, d_u8, 640, 640))",
-                            "    except Exception:",
-                            f"        with streams[{stream_key!r}]:",
-                            "            spatial_kernel((40, 40), (16, 16), (d_f32_a, d_f32_b, 640, 640))",
+                            f"    with annotate({('CUDA::' + n_label)!r}):",
+                            "        try:",
+                            f"            _mod_{idx_n} = cp.RawModule(code={cuda_code!r}, backend='nvrtc')",
+                            f"            _fn_{idx_n} = _mod_{idx_n}.get_function({fn_name!r})",
+                            f"            with streams[{stream_key!r}]:",
+                            f"                _fn_{idx_n}(((d_f32_a.size + 255) // 256,), (256,), (d_u8, d_u8, 640, 640))",
+                            "        except Exception:",
+                            f"            with streams[{stream_key!r}]:",
+                            "                spatial_kernel((40, 40), (16, 16), (d_f32_a, d_f32_b, 640, 640))",
                         ]
                     elif "bilateral" in tpl_id or "canny" in tpl_id or "warp" in tpl_id or "filter" in n_label.lower():
                         lines += [
-                            f"with annotate({('CUDA::' + n_label)!r}):",
-                            f"    with streams[{stream_key!r}]:",
-                            "        spatial_kernel((40, 40), (16, 16), (d_f32_a, d_f32_b, 640, 640))",
-                            "        d_f32_a, d_f32_b = d_f32_b, d_f32_a",
+                            f"    with annotate({('CUDA::' + n_label)!r}):",
+                            f"        with streams[{stream_key!r}]:",
+                            "            spatial_kernel((40, 40), (16, 16), (d_f32_a, d_f32_b, 640, 640))",
+                            "            d_f32_a, d_f32_b = d_f32_b, d_f32_a",
                         ]
                     else:
                         lines += [
-                            f"with annotate({('CUDA::' + n_label)!r}):",
-                            f"    with streams[{stream_key!r}]:",
-                            "        color_kernel(((d_f32_a.size + 255) // 256,), (256,), (d_f32_a, d_f32_b, d_f32_a.size))",
-                            "        d_f32_a, d_f32_b = d_f32_b, d_f32_a",
+                            f"    with annotate({('CUDA::' + n_label)!r}):",
+                            f"        with streams[{stream_key!r}]:",
+                            "            color_kernel(((d_f32_a.size + 255) // 256,), (256,), (d_f32_a, d_f32_b, d_f32_a.size))",
+                            "            d_f32_a, d_f32_b = d_f32_b, d_f32_a",
                         ]
                 else:
                     lines += [
-                        f"with annotate({('Stage::' + n_label)!r}):",
-                        f"    with streams[{stream_key!r}]:",
-                        "        d_f32_b = d_f32_a * np.float32(0.98) + np.float32(0.01)",
+                        f"    with annotate({('Stage::' + n_label)!r}):",
+                        f"        with streams[{stream_key!r}]:",
+                        "            d_f32_b = d_f32_a * np.float32(0.98) + np.float32(0.01)",
                     ]
 
             lines += [
-                "for _s in streams.values():",
-                "    _s.synchronize()",
+                "    for _s in streams.values():",
+                "        _s.synchronize()",
             ]
             target_py.write_text("\n".join(lines) + "\n", encoding="utf-8")
 

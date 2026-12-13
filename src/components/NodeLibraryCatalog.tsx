@@ -670,7 +670,14 @@ export const LIBRARY_ITEMS: LibraryTemplate[] = [
     subtitle: 'GstRtspServer Low-Latency Stream',
     inputs: [{ id: 'stream-in', label: 'NVMM Video Stream', dataType: 'video_stream', required: true }],
     outputs: [],
-    defaultParams: { codec: 'H.264', bitrate: '6 Mbps' },
+    defaultParams: {
+      codec: 'H.264',
+      bitrate: '6 Mbps',
+      rtspBindHost: '0.0.0.0',
+      rtspPort: 8554,
+      rtspMountPath: '/tensorstreamer/live',
+      rtspProtocol: 'RTSP (TCP/UDP)',
+    },
     icon: <Globe className="w-3.5 h-3.5" />,
   },
   {
