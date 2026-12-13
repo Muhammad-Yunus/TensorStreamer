@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  CloudUpload,
   Copy,
   Download,
   ExternalLink,
@@ -13,7 +14,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { WorkerInfo, WorkspaceCategory, WorkspaceItem } from '../types/studio';
+import type { SystemStatusInfo, WorkerInfo, WorkspaceCategory, WorkspaceItem } from '../types/studio';
 import {
   PROJECT_PRESETS,
   type PresetComplexity,
@@ -23,6 +24,8 @@ import {
 interface WorkspacesViewProps {
   workspaces: WorkspaceItem[];
   worker: WorkerInfo | null;
+  systemStatus: SystemStatusInfo | null;
+  authFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   onOpenCanvas: (ws: WorkspaceItem) => void;
   onCloneWorkspace: (ws: WorkspaceItem) => void;
   onDeleteWorkspace: (ws: WorkspaceItem) => void;
@@ -41,6 +44,8 @@ interface WorkspacesViewProps {
 export const WorkspacesView: React.FC<WorkspacesViewProps> = ({
   workspaces,
   worker,
+  systemStatus,
+  authFetch,
   onOpenCanvas,
   onCloneWorkspace,
   onDeleteWorkspace,
@@ -57,6 +62,12 @@ export const WorkspacesView: React.FC<WorkspacesViewProps> = ({
   const [presetsModalOpen, setPresetsModalOpen] = useState(false);
   const [presetFilter, setPresetFilter] = useState<'All' | PresetComplexity>('All');
   const [launchingPresetId, setLaunchingPresetId] = useState<string | null>(null);
+  const [archivingId, setArchivingId] = useState<string | null>(null);
+  const [archiveNotice, setArchiveNotice] = useState<{
+    id: string;
+    ok: boolean;
+    text: string;
+  } | null>(null);
 
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
@@ -142,6 +153,28 @@ export const WorkspacesView: React.FC<WorkspacesViewProps> = ({
     a.download = `${ws.slug}.tensorstreamer.json`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleArchiveRustfs = async (ws: WorkspaceItem) => {
+    setArchivingId(ws.id);
+    setArchiveNotice(null);
+    try {
+      const res = await authFetch(`/api/workspaces/${ws.id}/archive-rustfs`, { method: 'POST' });
+      const data = (await res.json()) as { bucket?: string; key?: string; error?: string };
+      if (!res.ok) {
+        setArchiveNotice({ id: ws.id, ok: false, text: data.error || 'Failed to archive to RustFS' });
+      } else {
+        setArchiveNotice({
+          id: ws.id,
+          ok: true,
+          text: `Archived "${ws.slug}" -> ${data.bucket}/${data.key}`,
+        });
+      }
+    } catch (err) {
+      setArchiveNotice({ id: ws.id, ok: false, text: (err as Error).message });
+    } finally {
+      setArchivingId(null);
+    }
   };
 
   const handleImportJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -411,11 +444,11 @@ export const WorkspacesView: React.FC<WorkspacesViewProps> = ({
                 </div>
               </div>
 
-              <div className="mt-3.5 grid grid-cols-3 gap-2">
+              <div className="mt-3.5 grid grid-cols-4 gap-1.5">
                 <button
                   type="button"
                   onClick={() => onOpenCanvas(ws)}
-                  className="h-8 bg-[#0078D4] hover:bg-[#106EBE] text-white text-[11.5px] font-medium rounded-md flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                  className="col-span-2 h-8 bg-[#0078D4] hover:bg-[#106EBE] text-white text-[11.5px] font-medium rounded-md flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
                   <span>Open Canvas</span>
@@ -423,20 +456,48 @@ export const WorkspacesView: React.FC<WorkspacesViewProps> = ({
                 <button
                   type="button"
                   onClick={() => onCloneWorkspace(ws)}
-                  className="h-8 bg-[#FFFFFF] hover:bg-[#EDF2F7] border border-[#CBD5E1] text-[#0F1115] text-[11.5px] font-medium rounded-md flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                  title="Clone workspace"
+                  className="h-8 bg-[#FFFFFF] hover:bg-[#EDF2F7] border border-[#CBD5E1] text-[#0F1115] text-[11.5px] font-medium rounded-md flex items-center justify-center gap-1 transition-colors whitespace-nowrap"
                 >
                   <Copy className="w-3.5 h-3.5 text-[#5C6A79]" />
                   <span>Clone</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => handleExportJson(ws)}
-                  className="h-8 bg-[#FFFFFF] hover:bg-[#EDF2F7] border border-[#CBD5E1] text-[#0F1115] text-[11.5px] font-medium rounded-md flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
-                >
-                  <Download className="w-3.5 h-3.5 text-[#5C6A79]" />
-                  <span>Export JSON</span>
-                </button>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => handleExportJson(ws)}
+                    title="Export JSON"
+                    className="flex-1 h-8 bg-[#FFFFFF] hover:bg-[#EDF2F7] border border-[#CBD5E1] text-[#0F1115] rounded-md flex items-center justify-center transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5 text-[#5C6A79]" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={archivingId === ws.id}
+                    onClick={() => handleArchiveRustfs(ws)}
+                    title={
+                      systemStatus?.rustfsConfigured
+                        ? `Backup to RustFS (${systemStatus.rustfsBucket})`
+                        : 'Backup to RustFS'
+                    }
+                    className="flex-1 h-8 bg-[#FFFFFF] hover:bg-[#EBF5FF] border border-[#CBD5E1] text-[#0078D4] disabled:opacity-50 rounded-md flex items-center justify-center transition-colors"
+                  >
+                    <CloudUpload className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
+              {archiveNotice && archiveNotice.id === ws.id && (
+                <div
+                  className={`mt-2 px-2 py-1 rounded text-[10.5px] font-mono truncate border ${
+                    archiveNotice.ok
+                      ? 'bg-[#E6F4EA] border-[#107C41]/30 text-[#107C41]'
+                      : 'bg-[#FDE7E9] border-[#F5B7BC] text-[#A80000]'
+                  }`}
+                  title={archiveNotice.text}
+                >
+                  {archiveNotice.text}
+                </div>
+              )}
             </div>
           ))}
         </div>

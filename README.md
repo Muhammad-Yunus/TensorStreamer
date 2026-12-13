@@ -76,6 +76,7 @@ tensorstreamer/
 │   ├── auth.ts                           # PBKDF2 password hashing & Bearer token auth
 │   ├── onnxParser.ts                     # Zero-dependency binary ONNX protobuf DAG parser
 │   ├── ptParser.ts                       # PyTorch (.pt/.pth) ZIP/pickle structure parser
+│   ├── rustfs.ts                         # S3-compatible RustFS client for models/engines/traces
 │   ├── store.ts                          # PostgreSQL (Drizzle) + memory-fallback persistence
 │   └── workerManager.ts                  # Internal NDJSON stdin/stdout IPC to Python worker
 ├── src/
@@ -142,8 +143,8 @@ flowchart LR
 | Layer | Technologies |
 | :--- | :--- |
 | **Frontend** | React 19, TypeScript 7, Tailwind CSS v4, `@xyflow/react` v13, `@dagrejs/dagre`, `lucide-react` |
-| **Backend & IPC** | Node.js 22, Express 4, `ws` WebSockets, `tsx`, NDJSON Child-Process IPC |
-| **Database & ORM** | PostgreSQL (`pg`), Drizzle ORM & Drizzle Kit |
+| **Backend & IPC** | Node.js 22, Express 4, `ws` WebSockets, `@aws-sdk/client-s3` (RustFS), `tsx`, NDJSON Child-Process IPC |
+| **Database & Storage** | PostgreSQL (`pg`), Drizzle ORM & Drizzle Kit, RustFS (S3-compatible object storage) |
 | **GPU / AI Worker** | Python 3, `pynvml`, `cuda-python` / `cupy`, `nvcc` / `NVRTC`, `tensorrt` / `trtexec`, `DeepStream` / `GStreamer`, `onnx`, `torch`, `nsys` |
 | **Tooling** | Vite 8, TypeScript (`tsc --noEmit`), ESBuild |
 
@@ -155,13 +156,14 @@ flowchart LR
 - **Node.js** `>= 20.x` and **npm**
 - **Python** `>= 3.10`
 - **PostgreSQL** `>= 15` (optional for local UI preview; required for persistent storage)
+- *(Optional)* **RustFS** S3-compatible object storage for persistent `.onnx`/`.pt`, `.engine`, `.nsys-rep`, and workspace snapshot artifacts
 - *(Optional for live GPU execution)* NVIDIA Driver + CUDA Toolkit (`nvcc`), TensorRT (`trtexec`), DeepStream SDK (`gst-inspect-1.0`), and Nsight Systems (`nsys`).
 
 ### 2. Configure Environment
 ```bash
 cp .env.example .env
 ```
-Edit `.env` with your PostgreSQL credentials (`DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`) and `PORT=3000`.
+Edit `.env` with your PostgreSQL credentials (`DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`), optional RustFS S3 storage credentials (`RUSTFS_BUCKET`, `RUSTFS_REGION`, `RUSTFS_ENDPOINT`, `RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY`), and `PORT=3000`.
 
 ### 3. Install Dependencies
 ```bash

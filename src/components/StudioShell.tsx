@@ -647,6 +647,25 @@ export const StudioShell: React.FC<StudioShellProps> = ({
               </div>
 
               <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-md p-3">
+                <div className="text-[#5C6A79] text-[11px]">RustFS Object Storage (S3)</div>
+                <div
+                  className={`font-mono mt-1 ${
+                    systemStatus?.rustfsConnected
+                      ? 'text-[#107C41]'
+                      : systemStatus?.rustfsConfigured
+                        ? 'text-[#D83B01]'
+                        : 'text-[#5C6A79]'
+                  }`}
+                >
+                  {systemStatus?.rustfsConnected
+                    ? `Connected • bucket "${systemStatus.rustfsBucket}" (${systemStatus.rustfsEndpoint})`
+                    : systemStatus?.rustfsConfigured
+                      ? `Configured (${systemStatus.rustfsBucket}) — ${systemStatus.rustfsError || 'Offline'}`
+                      : 'Local Disk Fallback — Set RUSTFS_ENDPOINT & credentials'}
+                </div>
+              </div>
+
+              <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-md p-3">
                 <div className="flex items-center justify-between mb-2">
                   <div>
                     <div className="text-[#5C6A79] text-[11px]">Internal Python Worker (IPC)</div>

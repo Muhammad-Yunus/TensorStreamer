@@ -19,13 +19,16 @@ import {
 import {
   ChevronDown,
   ChevronRight,
+  Cloud,
   Download,
   FolderOpen,
   HardDrive,
   Layers,
   Maximize2,
   Network,
+  RefreshCw,
   Search,
+  Trash2,
   Upload,
   X,
   ZoomIn,
@@ -40,6 +43,8 @@ import type {
   LocalModelCandidate,
   ModelArtifact,
   ModelLayerNode,
+  RustfsObjectItem,
+  SystemStatusInfo,
   WorkerInfo,
 } from '../types/studio';
 
@@ -48,6 +53,7 @@ interface ModelInspectorViewProps {
   selectedModelId: string;
   onSelectModelId: (id: string) => void;
   worker: WorkerInfo | null;
+  systemStatus: SystemStatusInfo | null;
   authFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   onModelUploaded: (model: ModelArtifact) => void;
   onExportEngine: (model: ModelArtifact) => void;
@@ -59,6 +65,7 @@ interface ModelInspectorViewProps {
     error?: boolean;
     engineName: string;
     enginePath?: string;
+    engineObjectKey?: string;
     precision?: 'FP32' | 'FP16' | 'INT8';
   } | null;
   triggerBuildSignal: number;
@@ -309,6 +316,7 @@ export const ModelInspectorView: React.FC<ModelInspectorViewProps> = ({
   selectedModelId,
   onSelectModelId,
   worker,
+  systemStatus,
   authFetch,
   onModelUploaded,
   onExportEngine,
@@ -332,6 +340,20 @@ export const ModelInspectorView: React.FC<ModelInspectorViewProps> = ({
   const [scanningDisk, setScanningDisk] = useState(false);
   const [loadingLocal, setLoadingLocal] = useState(false);
   const [diskError, setDiskError] = useState<string | null>(null);
+
+  const [rustfsModalOpen, setRustfsModalOpen] = useState(false);
+  const [rustfsPrefix, setRustfsPrefix] = useState<string>('models');
+  const [rustfsObjects, setRustfsObjects] = useState<RustfsObjectItem[]>([]);
+  const [rustfsStatus, setRustfsStatus] = useState<{
+    configured: boolean;
+    connected: boolean;
+    bucket: string | null;
+    endpoint: string | null;
+    error: string | null;
+  } | null>(null);
+  const [loadingRustfsList, setLoadingRustfsList] = useState(false);
+  const [loadingRustfsKey, setLoadingRustfsKey] = useState<string | null>(null);
+  const [rustfsError, setRustfsError] = useState<string | null>(null);
 
   const [layerSearch, setLayerSearch] = useState('');
   const [collapsedStages, setCollapsedStages] = useState<Record<string, boolean>>({});
@@ -395,6 +417,101 @@ export const ModelInspectorView: React.FC<ModelInspectorViewProps> = ({
     } finally {
       setScanningDisk(false);
     }
+  };
+
+  const fetchRustfsObjects = async (prefixOverride?: string) => {
+    const pfx = prefixOverride !== undefined ? prefixOverride : rustfsPrefix;
+    setLoadingRustfsList(true);
+    setRustfsError(null);
+    try {
+      const qs = pfx ? `?prefix=${encodeURIComponent(pfx)}` : '';
+      const res = await authFetch(`/api/storage/objects${qs}`);
+      const data = (await res.json()) as {
+        status?: {
+          configured: boolean;
+          connected: boolean;
+          bucket: string | null;
+          endpoint: string | null;
+          error: string | null;
+        };
+        objects?: RustfsObjectItem[];
+        error?: string;
+      };
+      if (data.status) setRustfsStatus(data.status);
+      setRustfsObjects(data.objects || []);
+      if (!res.ok || data.error) {
+        setRustfsError(data.error || 'Failed to query RustFS bucket');
+      }
+    } catch (err) {
+      setRustfsError((err as Error).message);
+    } finally {
+      setLoadingRustfsList(false);
+    }
+  };
+
+  const handleOpenRustfsModal = () => {
+    setRustfsModalOpen(true);
+    setRustfsError(null);
+    void fetchRustfsObjects(rustfsPrefix);
+  };
+
+  const handleInspectRustfsModel = async (key: string) => {
+    setLoadingRustfsKey(key);
+    setRustfsError(null);
+    try {
+      const res = await authFetch('/api/models/load-rustfs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key }),
+      });
+      const data = (await res.json()) as { model?: ModelArtifact; error?: string };
+      if (!res.ok || !data.model) {
+        setRustfsError(data.error || 'Failed to inspect model from RustFS');
+        return;
+      }
+      onModelUploaded(data.model);
+      onSelectModelId(data.model.id);
+      setRustfsModalOpen(false);
+    } catch (err) {
+      setRustfsError((err as Error).message);
+    } finally {
+      setLoadingRustfsKey(null);
+    }
+  };
+
+  const handleDeleteRustfsObject = async (key: string) => {
+    setRustfsError(null);
+    try {
+      const res = await authFetch('/api/storage/object', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key }),
+      });
+      if (!res.ok) {
+        const d = (await res.json().catch(() => ({}))) as { error?: string };
+        setRustfsError(d.error || 'Failed to delete object');
+        return;
+      }
+      await fetchRustfsObjects();
+    } catch (err) {
+      setRustfsError((err as Error).message);
+    }
+  };
+
+  const handleDownloadRustfsObject = async (key: string) => {
+    const res = await authFetch(`/api/storage/download?key=${encodeURIComponent(key)}`);
+    if (!res.ok) {
+      const d = (await res.json().catch(() => ({}))) as { error?: string };
+      setRustfsError(d.error || 'Download failed');
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = key.split('/').pop() || 'artifact.bin';
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const handleOpenDiskModal = () => {
@@ -622,6 +739,14 @@ export const ModelInspectorView: React.FC<ModelInspectorViewProps> = ({
           />
           <button
             type="button"
+            onClick={handleOpenRustfsModal}
+            className="h-8 px-3 bg-[#FFFFFF] hover:bg-[#EDF2F7] border border-[#CBD5E1] text-[#0F1115] text-[12px] font-medium rounded-md flex items-center gap-1.5 transition-colors"
+          >
+            <Cloud className="w-3.5 h-3.5 text-[#0078D4]" />
+            <span>Load from RustFS</span>
+          </button>
+          <button
+            type="button"
             onClick={handleOpenDiskModal}
             className="h-8 px-3 bg-[#FFFFFF] hover:bg-[#EDF2F7] border border-[#CBD5E1] text-[#0F1115] text-[12px] font-medium rounded-md flex items-center gap-1.5 transition-colors"
           >
@@ -635,7 +760,7 @@ export const ModelInspectorView: React.FC<ModelInspectorViewProps> = ({
             className="h-8 px-3.5 bg-[#0078D4] hover:bg-[#106EBE] text-white text-[12px] font-medium rounded-md flex items-center gap-1.5 transition-colors"
           >
             <Upload className="w-3.5 h-3.5" />
-            <span>{uploading ? 'Parsing Model...' : 'Upload .onnx / .pt'}</span>
+            <span>{uploading ? 'Parsing & Uploading...' : 'Upload .onnx / .pt'}</span>
           </button>
         </div>
       </div>
@@ -648,15 +773,23 @@ export const ModelInspectorView: React.FC<ModelInspectorViewProps> = ({
 
       {!activeModel ? (
         <div className="flex-1 flex items-center justify-center">
-          <div className="bg-[#FFFFFF] border border-[#CBD5E1] rounded-lg p-10 text-center max-w-md">
+          <div className="bg-[#FFFFFF] border border-[#CBD5E1] rounded-lg p-10 text-center max-w-lg">
             <h2 className="text-[15px] font-semibold text-[#0F1115]">No Models Loaded</h2>
             <p className="text-[12.5px] text-[#5C6A79] mt-1.5">
               Upload a real <span className="font-mono text-[#0F1115]">.onnx</span>,{' '}
               <span className="font-mono text-[#0F1115]">.pt</span>, or{' '}
-              <span className="font-mono text-[#0F1115]">.pth</span> file or load one directly from
-              server local disk to visualize its Netron DAG and compile a TensorRT engine.
+              <span className="font-mono text-[#0F1115]">.pth</span> file (automatically stored in
+              RustFS when configured) or load directly from RustFS bucket / local disk.
             </p>
-            <div className="mt-5 flex items-center justify-center gap-2.5">
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={handleOpenRustfsModal}
+                className="h-9 px-4 bg-[#FFFFFF] hover:bg-[#EDF2F7] border border-[#CBD5E1] text-[#0F1115] text-[12.5px] font-medium rounded-md inline-flex items-center gap-1.5"
+              >
+                <Cloud className="w-4 h-4 text-[#0078D4]" />
+                <span>Load from RustFS</span>
+              </button>
               <button
                 type="button"
                 onClick={handleOpenDiskModal}
@@ -879,6 +1012,21 @@ export const ModelInspectorView: React.FC<ModelInspectorViewProps> = ({
                     <span className="text-[#0F1115]">.pt → torch.onnx.export → .engine</span>
                   </div>
                 )}
+                <div className="mt-2 flex items-center justify-between gap-2 text-[10.5px] font-mono">
+                  <span className="text-[#5C6A79]">Storage</span>
+                  <span
+                    className={`truncate max-w-[190px] px-1.5 py-0.5 rounded border ${
+                      activeModel.storageBackend === 'rustfs' && activeModel.objectKey
+                        ? 'bg-[#EBF5FF] border-[#0078D4]/30 text-[#0078D4]'
+                        : 'bg-[#F8FAFC] border-[#CBD5E1] text-[#5C6A79]'
+                    }`}
+                    title={activeModel.objectKey || activeModel.filePath}
+                  >
+                    {activeModel.storageBackend === 'rustfs' && activeModel.objectKey
+                      ? `RustFS: ${activeModel.objectKey}`
+                      : 'Local Disk'}
+                  </span>
+                </div>
               </div>
 
               <div>
@@ -945,10 +1093,15 @@ export const ModelInspectorView: React.FC<ModelInspectorViewProps> = ({
                 <div className="text-[11px] text-[#5C6A79] mt-0.5 font-mono tabular-nums">
                   Fusible Conv/Act pairs: {activeModel.fusibleLayers} / {activeModel.totalLayers}
                 </div>
-                {activeModel.enginePath && (
+                {(activeModel.enginePath || activeModel.engineObjectKey) && (
                   <div className="mt-1.5 p-2 bg-[#E6F4EA] border border-[#107C41]/30 rounded flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-[#107C41] font-mono truncate">
-                      {activeModel.enginePath}
+                    <span
+                      className="text-[11px] text-[#107C41] font-mono truncate"
+                      title={activeModel.engineObjectKey || activeModel.enginePath || ''}
+                    >
+                      {activeModel.engineObjectKey
+                        ? `RustFS: ${activeModel.engineObjectKey}`
+                        : activeModel.enginePath}
                     </span>
                     <button
                       type="button"
@@ -1145,6 +1298,149 @@ export const ModelInspectorView: React.FC<ModelInspectorViewProps> = ({
                   {loadingLocal ? 'Loading...' : 'Load Path'}
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* RustFS Bucket Model Browser Modal */}
+      {rustfsModalOpen && (
+        <div
+          className="fixed inset-0 bg-[#0F1115]/40 z-50 flex items-center justify-center px-4"
+          onClick={() => setRustfsModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-2xl bg-[#FFFFFF] border border-[#CBD5E1] rounded-lg p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-[#E2E8F0]">
+              <div>
+                <h2 className="text-[15px] font-semibold text-[#0F1115] flex items-center gap-2">
+                  <Cloud className="w-4 h-4 text-[#0078D4]" />
+                  <span>
+                    RustFS Object Storage
+                    {rustfsStatus?.bucket || systemStatus?.rustfsBucket
+                      ? ` (${rustfsStatus?.bucket || systemStatus?.rustfsBucket})`
+                      : ''}
+                  </span>
+                </h2>
+                <p className="text-[12px] text-[#5C6A79] mt-0.5">
+                  Browse uploaded models, compiled TensorRT engines, and artifacts in RustFS.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRustfsModalOpen(false)}
+                className="text-[#5C6A79] hover:text-[#0F1115]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                {(['models', 'engines', ''] as const).map((pfx) => {
+                  const active = rustfsPrefix === pfx;
+                  return (
+                    <button
+                      key={pfx || 'all'}
+                      type="button"
+                      onClick={() => {
+                        setRustfsPrefix(pfx);
+                        void fetchRustfsObjects(pfx);
+                      }}
+                      className={`h-7 px-2.5 rounded text-[11.5px] font-mono border transition-colors ${
+                        active
+                          ? 'bg-[#0078D4] border-[#0078D4] text-white'
+                          : 'bg-[#F8FAFC] border-[#CBD5E1] text-[#5C6A79] hover:text-[#0F1115]'
+                      }`}
+                    >
+                      {pfx ? `${pfx}/` : 'All Objects'}
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                disabled={loadingRustfsList}
+                onClick={() => fetchRustfsObjects()}
+                className="h-7 px-2.5 bg-[#FFFFFF] hover:bg-[#EDF2F7] border border-[#CBD5E1] rounded text-[11.5px] text-[#0F1115] flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingRustfsList ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+            </div>
+
+            {rustfsError && (
+              <div className="px-3 py-2 bg-[#FDE7E9] border border-[#F5B7BC] rounded text-[11.5px] font-mono text-[#A80000]">
+                {rustfsError}
+              </div>
+            )}
+
+            <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-md max-h-64 overflow-y-auto divide-y divide-[#E2E8F0]">
+              {!rustfsStatus?.configured && !systemStatus?.rustfsConfigured ? (
+                <div className="py-8 px-4 text-center text-[12px] font-mono text-[#5C6A79]">
+                  RustFS is not configured. Set RUSTFS_ENDPOINT, RUSTFS_BUCKET, RUSTFS_ACCESS_KEY,
+                  and RUSTFS_SECRET_KEY in environment secrets.
+                </div>
+              ) : rustfsObjects.length === 0 ? (
+                <div className="py-8 text-center text-[12px] font-mono text-[#5C6A79]">
+                  {loadingRustfsList
+                    ? 'Listing RustFS bucket objects...'
+                    : 'No objects found under this prefix.'}
+                </div>
+              ) : (
+                rustfsObjects.map((obj) => {
+                  const isInspectable = /\.(onnx|pt|pth)$/i.test(obj.key);
+                  return (
+                    <div
+                      key={obj.key}
+                      className="px-3 py-2.5 flex items-center justify-between gap-3 hover:bg-[#EDF2F7]"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-[12px] text-[#0F1115] truncate">
+                            {obj.filename}
+                          </span>
+                          <span className="font-mono text-[10.5px] text-[#5C6A79] tabular-nums">
+                            {obj.sizeMb} MB
+                          </span>
+                        </div>
+                        <div className="font-mono text-[10.5px] text-[#8B949E] truncate mt-0.5">
+                          {obj.key}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {isInspectable && (
+                          <button
+                            type="button"
+                            disabled={loadingRustfsKey === obj.key}
+                            onClick={() => handleInspectRustfsModel(obj.key)}
+                            className="h-7 px-3 bg-[#0078D4] hover:bg-[#106EBE] disabled:opacity-60 text-white text-[11.5px] font-medium rounded"
+                          >
+                            {loadingRustfsKey === obj.key ? 'Loading...' : 'Inspect'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadRustfsObject(obj.key)}
+                          title="Download"
+                          className="h-7 w-7 bg-[#FFFFFF] hover:bg-[#EDF2F7] border border-[#CBD5E1] text-[#5C6A79] hover:text-[#0F1115] rounded flex items-center justify-center"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteRustfsObject(obj.key)}
+                          title="Delete object"
+                          className="h-7 w-7 bg-[#FFFFFF] hover:bg-[#FDE7E9] border border-[#CBD5E1] text-[#A80000] rounded flex items-center justify-center"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
             </div>
           </div>
         </div>

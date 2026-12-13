@@ -59,6 +59,9 @@ export const models = tensorstreamerSchema.table('models', {
   name: text('name').notNull(),
   filename: text('filename').notNull(),
   filePath: text('file_path').notNull(),
+  storageBackend: text('storage_backend').notNull().default('local'),
+  objectKey: text('object_key'),
+  engineObjectKey: text('engine_object_key'),
   sizeMb: doublePrecision('size_mb').notNull(),
   framework: text('framework').notNull(),
   precision: text('precision').notNull(),
@@ -83,6 +86,7 @@ export const profilingRuns = tensorstreamerSchema.table('profiling_runs', {
   tensorCoreUtil: doublePrecision('tensor_core_util').notNull(),
   timelineJson: jsonb('timeline_json').$type<Record<string, unknown>[]>().notNull(),
   nsysReportPath: text('nsys_report_path'),
+  nsysObjectKey: text('nsys_object_key'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 

@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
-import { Search } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Cloud, Download, RefreshCw, Search, Trash2, Upload } from 'lucide-react';
 import type {
   ProfilingRunItem,
+  RustfsObjectItem,
   SystemLogEntry,
   SystemStatusInfo,
   TelemetrySnapshot,
@@ -12,6 +13,7 @@ interface TelemetryMonitorViewProps {
   telemetry: TelemetrySnapshot | null;
   worker: WorkerInfo | null;
   systemStatus: SystemStatusInfo | null;
+  authFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   logs: SystemLogEntry[];
   profilingRuns: ProfilingRunItem[];
 }
@@ -80,6 +82,7 @@ export const TelemetryMonitorView: React.FC<TelemetryMonitorViewProps> = ({
   telemetry,
   worker,
   systemStatus,
+  authFetch,
   logs,
   profilingRuns,
 }) => {
@@ -92,6 +95,95 @@ export const TelemetryMonitorView: React.FC<TelemetryMonitorViewProps> = ({
   });
   const [logSearch, setLogSearch] = useState('');
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
+
+  const [storageObjects, setStorageObjects] = useState<RustfsObjectItem[]>([]);
+  const [storagePrefix, setStoragePrefix] = useState<string>('');
+  const [storageLoading, setStorageLoading] = useState(false);
+  const [storageUploading, setStorageUploading] = useState(false);
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const storageFileRef = useRef<HTMLInputElement | null>(null);
+
+  const loadStorageObjects = async (prefixOverride?: string) => {
+    const pfx = prefixOverride !== undefined ? prefixOverride : storagePrefix;
+    setStorageLoading(true);
+    setStorageError(null);
+    try {
+      const qs = pfx ? `?prefix=${encodeURIComponent(pfx)}` : '';
+      const res = await authFetch(`/api/storage/objects${qs}`);
+      const data = (await res.json()) as { objects?: RustfsObjectItem[]; error?: string };
+      setStorageObjects(data.objects || []);
+      if (!res.ok || data.error) setStorageError(data.error || 'Failed to list RustFS objects');
+    } catch (err) {
+      setStorageError((err as Error).message);
+    } finally {
+      setStorageLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadStorageObjects('');
+  }, []);
+
+  const handleUploadStorageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setStorageUploading(true);
+    setStorageError(null);
+    try {
+      const buf = await file.arrayBuffer();
+      const targetPrefix = storagePrefix || 'files';
+      const res = await authFetch('/api/storage/upload', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'x-filename': file.name,
+          'x-prefix': targetPrefix,
+        },
+        body: buf,
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        setStorageError(data.error || 'Failed to upload to RustFS');
+        return;
+      }
+      await loadStorageObjects();
+    } catch (err) {
+      setStorageError((err as Error).message);
+    } finally {
+      setStorageUploading(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleDownloadStorageFile = async (key: string) => {
+    const res = await authFetch(`/api/storage/download?key=${encodeURIComponent(key)}`);
+    if (!res.ok) {
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      setStorageError(data.error || 'Download failed');
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = key.split('/').pop() || 'artifact.bin';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDeleteStorageFile = async (key: string) => {
+    const res = await authFetch('/api/storage/object', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key }),
+    });
+    if (!res.ok) {
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      setStorageError(data.error || 'Delete failed');
+      return;
+    }
+    await loadStorageObjects();
+  };
 
   const t = telemetry;
   const hasGpu = Boolean(t?.hasGpu);
@@ -325,6 +417,24 @@ export const TelemetryMonitorView: React.FC<TelemetryMonitorViewProps> = ({
                 {systemStatus?.databaseConnected ? 'PostgreSQL Connected' : 'Memory Fallback'}
               </span>
             </div>
+            <div className="flex items-center justify-between py-1 border-b border-[#E2E8F0]">
+              <span className="text-[#5C6A79]">RustFS Storage</span>
+              <span
+                className={
+                  systemStatus?.rustfsConnected
+                    ? 'text-[#107C41]'
+                    : systemStatus?.rustfsConfigured
+                      ? 'text-[#D83B01]'
+                      : 'text-[#5C6A79]'
+                }
+              >
+                {systemStatus?.rustfsConnected
+                  ? `Connected (${systemStatus.rustfsBucket})`
+                  : systemStatus?.rustfsConfigured
+                    ? 'Configured (Offline)'
+                    : 'Local Disk'}
+              </span>
+            </div>
             {(
               [
                 ['NVIDIA GPU', worker?.capabilities.hasGpu],
@@ -412,6 +522,135 @@ export const TelemetryMonitorView: React.FC<TelemetryMonitorViewProps> = ({
                     </tr>
                   );
                 })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* RustFS Object Storage Bucket Explorer */}
+      <div className="bg-[#FFFFFF] border border-[#CBD5E1] rounded-lg p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+          <div>
+            <div className="text-[11.5px] font-semibold tracking-wider text-[#0F1115] flex items-center gap-1.5">
+              <Cloud className="w-3.5 h-3.5 text-[#0078D4]" />
+              <span>
+                RUSTFS OBJECT STORAGE
+                {systemStatus?.rustfsBucket ? ` (${systemStatus.rustfsBucket})` : ''}
+              </span>
+            </div>
+            <div className="text-[11px] font-mono text-[#5C6A79] mt-0.5">
+              {systemStatus?.rustfsConfigured
+                ? `${systemStatus.rustfsEndpoint || 'Configured endpoint'} • ${storageObjects.length} objects`
+                : 'Set RUSTFS_ENDPOINT, RUSTFS_BUCKET, RUSTFS_ACCESS_KEY & RUSTFS_SECRET_KEY to enable S3 persistence'}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={storageFileRef}
+              type="file"
+              onChange={handleUploadStorageFile}
+              className="hidden"
+            />
+            {(['', 'models', 'engines', 'profiles', 'workspaces', 'files'] as const).map((pfx) => (
+              <button
+                key={pfx || 'all'}
+                type="button"
+                onClick={() => {
+                  setStoragePrefix(pfx);
+                  void loadStorageObjects(pfx);
+                }}
+                className={`px-2 py-1 rounded text-[11px] font-mono border transition-colors ${
+                  storagePrefix === pfx
+                    ? 'bg-[#EBF5FF] border-[#0078D4] text-[#0078D4]'
+                    : 'bg-[#F8FAFC] border-[#E2E8F0] text-[#5C6A79] hover:text-[#0F1115]'
+                }`}
+              >
+                {pfx ? `${pfx}/` : 'All'}
+              </button>
+            ))}
+            <button
+              type="button"
+              disabled={storageLoading}
+              onClick={() => loadStorageObjects()}
+              className="h-7 px-2.5 bg-[#FFFFFF] hover:bg-[#EDF2F7] border border-[#CBD5E1] rounded text-[11.5px] text-[#0F1115] flex items-center gap-1.5"
+            >
+              <RefreshCw className={`w-3 h-3 ${storageLoading ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </button>
+            <button
+              type="button"
+              disabled={storageUploading || !systemStatus?.rustfsConfigured}
+              onClick={() => storageFileRef.current?.click()}
+              className="h-7 px-3 bg-[#0078D4] hover:bg-[#106EBE] disabled:opacity-50 text-white rounded text-[11.5px] font-medium flex items-center gap-1.5"
+            >
+              <Upload className="w-3 h-3" />
+              <span>{storageUploading ? 'Uploading...' : 'Upload File'}</span>
+            </button>
+          </div>
+        </div>
+
+        {storageError && (
+          <div className="mb-3 px-3 py-2 bg-[#FDE7E9] border border-[#F5B7BC] rounded text-[11.5px] font-mono text-[#A80000]">
+            {storageError}
+          </div>
+        )}
+
+        {storageObjects.length === 0 ? (
+          <div className="py-5 text-center text-[12px] font-mono text-[#5C6A79] bg-[#F8FAFC] border border-[#E2E8F0] rounded">
+            {!systemStatus?.rustfsConfigured
+              ? 'RustFS credentials are not configured in server environment.'
+              : storageLoading
+                ? 'Loading bucket objects...'
+                : 'No artifacts stored in this bucket prefix yet.'}
+          </div>
+        ) : (
+          <div className="overflow-x-auto max-h-56 overflow-y-auto">
+            <table className="w-full text-left font-mono text-[11.5px]">
+              <thead>
+                <tr className="border-b border-[#E2E8F0] text-[#5C6A79] text-[10.5px]">
+                  <th className="py-2 pr-4">OBJECT KEY</th>
+                  <th className="py-2 pr-4">CATEGORY</th>
+                  <th className="py-2 pr-4">SIZE</th>
+                  <th className="py-2 pr-4">MODIFIED</th>
+                  <th className="py-2 text-right">ACTIONS</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0]">
+                {storageObjects.map((obj) => (
+                  <tr key={obj.key} className="hover:bg-[#F8FAFC]">
+                    <td className="py-2 pr-4 text-[#0F1115] truncate max-w-[320px]" title={obj.key}>
+                      {obj.key}
+                    </td>
+                    <td className="py-2 pr-4 text-[#5C6A79]">{obj.prefix}</td>
+                    <td className="py-2 pr-4 text-[#0F1115] tabular-nums">{obj.sizeMb} MB</td>
+                    <td className="py-2 pr-4 text-[#5C6A79] tabular-nums">
+                      {obj.lastModified ? new Date(obj.lastModified).toLocaleString() : '—'}
+                    </td>
+                    <td className="py-2 text-right">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadStorageFile(obj.key)}
+                          title="Download"
+                          className="h-6 px-2 bg-[#FFFFFF] hover:bg-[#EDF2F7] border border-[#CBD5E1] text-[#0F1115] rounded inline-flex items-center gap-1 text-[10.5px]"
+                        >
+                          <Download className="w-3 h-3" />
+                          <span>Get</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteStorageFile(obj.key)}
+                          title="Delete"
+                          className="h-6 w-6 bg-[#FFFFFF] hover:bg-[#FDE7E9] border border-[#CBD5E1] text-[#A80000] rounded inline-flex items-center justify-center"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>

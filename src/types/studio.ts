@@ -207,6 +207,9 @@ export interface ModelArtifact {
   name: string;
   filename: string;
   filePath: string;
+  storageBackend?: 'rustfs' | 'local';
+  objectKey?: string | null;
+  engineObjectKey?: string | null;
   sizeMb: number;
   framework: 'ONNX' | 'PyTorch' | string;
   precision: 'FP32' | 'FP16' | 'INT8';
@@ -224,6 +227,16 @@ export interface LocalModelCandidate {
   sizeMb: number;
   format: 'onnx' | 'pt' | 'pth';
   modifiedAt: string;
+}
+
+export interface RustfsObjectItem {
+  key: string;
+  filename: string;
+  prefix: string;
+  sizeBytes: number;
+  sizeMb: number;
+  lastModified: string | null;
+  etag?: string;
 }
 
 export interface NsightStreamEvent {
@@ -278,6 +291,7 @@ export interface ProfilingRunItem {
   tensorCoreUtil: number;
   timeline: NsightStreamEvent[];
   nsysReportPath: string | null;
+  nsysObjectKey?: string | null;
   createdAt: string;
 }
 
@@ -295,4 +309,9 @@ export interface SystemStatusInfo {
   databaseError: string | null;
   workerPid: number | null;
   workerConnected: boolean;
+  rustfsConfigured?: boolean;
+  rustfsConnected?: boolean;
+  rustfsBucket?: string | null;
+  rustfsEndpoint?: string | null;
+  rustfsError?: string | null;
 }

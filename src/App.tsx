@@ -84,13 +84,14 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (buildProgress?.done && !buildProgress.error && buildProgress.enginePath) {
+    if (buildProgress?.done && !buildProgress.error && (buildProgress.enginePath || buildProgress.engineObjectKey)) {
       setModels((prev) =>
         prev.map((m) =>
           m.id === buildProgress.modelId
             ? {
                 ...m,
                 enginePath: buildProgress.enginePath || m.enginePath,
+                engineObjectKey: buildProgress.engineObjectKey ?? m.engineObjectKey,
                 precision: buildProgress.precision || m.precision,
               }
             : m,
@@ -313,7 +314,7 @@ export default function App() {
   };
 
   const handleExportEngine = (model: ModelArtifact) => {
-    if (!model.enginePath) {
+    if (!model.enginePath && !model.engineObjectKey) {
       setBannerError('Compile a TensorRT .engine artifact first.');
       return;
     }
@@ -417,6 +418,8 @@ export default function App() {
             <WorkspacesView
               workspaces={workspaces}
               worker={worker}
+              systemStatus={systemStatus}
+              authFetch={authFetch}
               onOpenCanvas={(ws) => {
                 handleSelectWorkspace(ws);
                 navigate('canvas', ws.id);
@@ -450,6 +453,7 @@ export default function App() {
               selectedModelId={selectedModelId}
               onSelectModelId={setSelectedModelId}
               worker={worker}
+              systemStatus={systemStatus}
               authFetch={authFetch}
               onModelUploaded={(m) => {
                 setModels((prev) => [m, ...prev]);
@@ -466,6 +470,7 @@ export default function App() {
               telemetry={telemetry}
               worker={worker}
               systemStatus={systemStatus}
+              authFetch={authFetch}
               logs={logs}
               profilingRuns={profilingRuns}
             />

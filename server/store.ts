@@ -8,6 +8,7 @@ import {
   workers,
   workspaces,
 } from '../src/db/schema.ts';
+import { rustfsService } from './rustfs.ts';
 import type {
   ModelArtifact,
   NsightStreamEvent,
@@ -194,12 +195,18 @@ class StudioStore {
   }
 
   getSystemStatus(): SystemStatusInfo {
+    const rustfs = rustfsService.getStatus();
     return {
       databaseConnected: this.dbConnected,
       databaseMode: this.dbConnected ? 'postgresql' : 'memory-fallback',
       databaseError: this.dbLastError,
       workerPid: this.worker.pid,
       workerConnected: this.worker.status !== 'offline',
+      rustfsConfigured: rustfs.configured,
+      rustfsConnected: rustfs.connected,
+      rustfsBucket: rustfs.bucket,
+      rustfsEndpoint: rustfs.endpoint,
+      rustfsError: rustfs.error,
     };
   }
 
@@ -452,6 +459,9 @@ class StudioStore {
           name: r.name,
           filename: r.filename,
           filePath: r.filePath,
+          storageBackend: (r.storageBackend === 'rustfs' ? 'rustfs' : 'local') as 'rustfs' | 'local',
+          objectKey: r.objectKey,
+          engineObjectKey: r.engineObjectKey,
           sizeMb: r.sizeMb,
           framework: r.framework,
           precision: r.precision as ModelArtifact['precision'],
@@ -479,6 +489,9 @@ class StudioStore {
           name: model.name,
           filename: model.filename,
           filePath: model.filePath,
+          storageBackend: model.storageBackend || 'local',
+          objectKey: model.objectKey ?? null,
+          engineObjectKey: model.engineObjectKey ?? null,
           sizeMb: model.sizeMb,
           framework: model.framework,
           precision: model.precision,
@@ -505,11 +518,19 @@ class StudioStore {
     id: string,
     precision: 'FP32' | 'FP16' | 'INT8',
     enginePath: string,
+    engineObjectKey?: string | null,
   ): Promise<void> {
     const db = getDb();
     if (db) {
       try {
-        await db.update(models).set({ precision, enginePath }).where(eq(models.id, id));
+        await db
+          .update(models)
+          .set({
+            precision,
+            enginePath,
+            ...(engineObjectKey !== undefined ? { engineObjectKey } : {}),
+          })
+          .where(eq(models.id, id));
         this.dbConnected = true;
         return;
       } catch (err) {
@@ -520,6 +541,9 @@ class StudioStore {
     if (m) {
       m.precision = precision;
       m.enginePath = enginePath;
+      if (engineObjectKey !== undefined) {
+        m.engineObjectKey = engineObjectKey;
+      }
     }
   }
 
@@ -567,6 +591,7 @@ class StudioStore {
     tensorCoreUtil: number;
     timeline: NsightStreamEvent[];
     nsysReportPath: string | null;
+    nsysObjectKey?: string | null;
   }): Promise<ProfilingRunItem> {
     const db = getDb();
     if (db) {
@@ -582,6 +607,7 @@ class StudioStore {
             tensorCoreUtil: run.tensorCoreUtil,
             timelineJson: run.timeline as unknown as Array<Record<string, unknown>>,
             nsysReportPath: run.nsysReportPath,
+            nsysObjectKey: run.nsysObjectKey ?? null,
           })
           .returning();
         this.dbConnected = true;
@@ -595,6 +621,7 @@ class StudioStore {
           tensorCoreUtil: inserted.tensorCoreUtil,
           timeline: run.timeline,
           nsysReportPath: inserted.nsysReportPath,
+          nsysObjectKey: inserted.nsysObjectKey,
           createdAt: inserted.createdAt.toISOString(),
         };
       } catch (err) {
@@ -612,6 +639,7 @@ class StudioStore {
       tensorCoreUtil: run.tensorCoreUtil,
       timeline: run.timeline,
       nsysReportPath: run.nsysReportPath,
+      nsysObjectKey: run.nsysObjectKey ?? null,
       createdAt: new Date().toISOString(),
     };
     this.profilingRunsMem.unshift(memRun);
@@ -641,6 +669,7 @@ class StudioStore {
           tensorCoreUtil: r.tensorCoreUtil,
           timeline: r.timelineJson as unknown as NsightStreamEvent[],
           nsysReportPath: r.nsysReportPath,
+          nsysObjectKey: r.nsysObjectKey,
           createdAt: r.createdAt.toISOString(),
         }));
       } catch (err) {

@@ -15,6 +15,7 @@ export interface BuildProgressEvent {
   precision?: 'FP32' | 'FP16' | 'INT8';
   engineName: string;
   enginePath?: string;
+  engineObjectKey?: string;
 }
 
 export function useStudioSocket(authToken: string | null) {

@@ -18,6 +18,7 @@ import {
 } from './server/auth.ts';
 import { parseOnnxBinary } from './server/onnxParser.ts';
 import { parsePyTorchBinary } from './server/ptParser.ts';
+import { rustfsService } from './server/rustfs.ts';
 import { store } from './server/store.ts';
 import { workerManager } from './server/workerManager.ts';
 import type { LocalModelCandidate, ModelEdge, ModelLayerNode } from './src/types/studio.ts';
@@ -144,9 +145,16 @@ function scanDirectoryForModels(dirPath: string): LocalModelCandidate[] {
   return results;
 }
 
-async function inspectAndPersistModel(filePath: string, filename: string, sizeBytes: number) {
+async function inspectAndPersistModel(
+  filePath: string,
+  filename: string,
+  sizeBytes: number,
+  storageMeta?: { storageBackend?: 'rustfs' | 'local'; objectKey?: string | null },
+) {
   const lower = filename.toLowerCase();
   const sizeMb = Math.round((sizeBytes / (1024 * 1024)) * 100) / 100;
+  const storageBackend = storageMeta?.storageBackend || 'local';
+  const objectKey = storageMeta?.objectKey ?? null;
 
   if (lower.endsWith('.onnx')) {
     const buf = fs.readFileSync(filePath);
@@ -156,6 +164,9 @@ async function inspectAndPersistModel(filePath: string, filename: string, sizeBy
       name: filename.replace(/\.onnx$/i, ''),
       filename: path.basename(filename),
       filePath,
+      storageBackend,
+      objectKey,
+      engineObjectKey: null,
       sizeMb,
       framework: 'ONNX',
       precision: 'FP32',
@@ -178,6 +189,9 @@ async function inspectAndPersistModel(filePath: string, filename: string, sizeBy
         name: filename.replace(/\.(pt|pth)$/i, ''),
         filename: path.basename(filename),
         filePath,
+        storageBackend,
+        objectKey,
+        engineObjectKey: null,
         sizeMb,
         framework: 'PyTorch',
         precision: 'FP32',
@@ -198,6 +212,9 @@ async function inspectAndPersistModel(filePath: string, filename: string, sizeBy
     name: filename.replace(/\.(pt|pth)$/i, ''),
     filename: path.basename(filename),
     filePath,
+    storageBackend,
+    objectKey,
+    engineObjectKey: null,
     sizeMb,
     framework: 'PyTorch',
     precision: 'FP32',
@@ -491,6 +508,40 @@ app.post('/api/workspaces/:id/clone', requireAuth, async (req: AuthenticatedRequ
   }
 });
 
+app.post('/api/workspaces/:id/archive-rustfs', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const ws = await store.getWorkspace(req.params.id, req.user!.id);
+    if (!ws) {
+      res.status(404).json({ error: 'Workspace not found' });
+      return;
+    }
+    if (!rustfsService.isConfigured()) {
+      res.status(409).json({
+        error: 'RustFS is not configured. Set RUSTFS_ENDPOINT, RUSTFS_BUCKET, RUSTFS_ACCESS_KEY, and RUSTFS_SECRET_KEY.',
+      });
+      return;
+    }
+    const key = rustfsService.sanitizeObjectKey(
+      'workspaces',
+      `${ws.slug}_${Date.now()}.tensorstreamer.json`,
+    );
+    const uploaded = await rustfsService.uploadBuffer(
+      key,
+      JSON.stringify(ws, null, 2),
+      'application/json',
+    );
+    const log = store.addLog({
+      level: 'INFO',
+      source: 'Express BE',
+      message: `Archived workspace "${ws.slug}" to RustFS (${uploaded.bucket}/${uploaded.key})`,
+    });
+    broadcastToClients('LOG_EVENT', log);
+    res.status(201).json({ archived: true, ...uploaded });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
 app.post('/api/workspaces/:id/run', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const ws = await store.getWorkspace(req.params.id, req.user!.id);
@@ -570,6 +621,35 @@ app.post('/api/workspaces/:id/profile', requireAuth, async (req: AuthenticatedRe
       res.status(409).json(result);
       return;
     }
+    let nsysObjectKey: string | null = null;
+    if (result.nsysReportPath && fs.existsSync(result.nsysReportPath) && rustfsService.isConfigured()) {
+      try {
+        const key = rustfsService.sanitizeObjectKey(
+          `profiles/${ws.slug}`,
+          path.basename(result.nsysReportPath),
+        );
+        const uploaded = await rustfsService.uploadFile(
+          key,
+          result.nsysReportPath,
+          'application/octet-stream',
+        );
+        nsysObjectKey = uploaded.key;
+        const upLog = store.addLog({
+          level: 'INFO',
+          source: 'Nsight nsys',
+          message: `Uploaded Nsight capture to RustFS (${uploaded.bucket}/${uploaded.key})`,
+        });
+        broadcastToClients('LOG_EVENT', upLog);
+      } catch (err) {
+        const warnLog = store.addLog({
+          level: 'WARN',
+          source: 'Nsight nsys',
+          message: `Saved Nsight report locally; RustFS upload failed: ${(err as Error).message}`,
+        });
+        broadcastToClients('LOG_EVENT', warnLog);
+      }
+    }
+
     const snap = store.getTelemetry();
     const savedRun = await store.saveProfilingRun({
       workspaceId: ws.id,
@@ -579,6 +659,7 @@ app.post('/api/workspaces/:id/profile', requireAuth, async (req: AuthenticatedRe
       tensorCoreUtil: snap.tensorCoreActivity ?? 0,
       timeline: result.timeline ?? [],
       nsysReportPath: result.nsysReportPath ?? null,
+      nsysObjectKey,
     });
     if (result.timeline && result.timeline.length > 0) {
       store.ingestTelemetry({ streamEvents: result.timeline });
@@ -645,12 +726,34 @@ app.post('/api/models/load-local', requireAuth, async (req, res) => {
     const resolved = resolveAllowedModelFile(localPath);
     const stat = fs.statSync(resolved);
     const filename = path.basename(resolved);
-    const model = await inspectAndPersistModel(resolved, filename, stat.size);
+
+    let storageBackend: 'rustfs' | 'local' = 'local';
+    let objectKey: string | null = null;
+    if (rustfsService.isConfigured()) {
+      try {
+        const key = rustfsService.sanitizeObjectKey('models', `${Date.now()}_${filename}`);
+        const uploaded = await rustfsService.uploadFile(key, resolved, 'application/octet-stream');
+        storageBackend = 'rustfs';
+        objectKey = uploaded.key;
+      } catch (err) {
+        const warnLog = store.addLog({
+          level: 'WARN',
+          source: 'Express BE',
+          message: `RustFS sync skipped for "${filename}": ${(err as Error).message}`,
+        });
+        broadcastToClients('LOG_EVENT', warnLog);
+      }
+    }
+
+    const model = await inspectAndPersistModel(resolved, filename, stat.size, {
+      storageBackend,
+      objectKey,
+    });
 
     const log = store.addLog({
       level: 'INFO',
       source: 'Express BE',
-      message: `Loaded local ${model.framework} model "${model.filename}" from ${resolved} (${model.totalLayers} ops)`,
+      message: `Loaded local ${model.framework} model "${model.filename}" (${model.totalLayers} ops)${objectKey ? ` • RustFS: ${objectKey}` : ''}`,
     });
     broadcastToClients('LOG_EVENT', log);
     res.status(201).json({ model });
@@ -659,7 +762,48 @@ app.post('/api/models/load-local', requireAuth, async (req, res) => {
   }
 });
 
-// Upload a real .onnx, .pt, or .pth binary model
+app.post('/api/models/load-rustfs', requireAuth, async (req, res) => {
+  try {
+    const { key } = req.body as { key?: string };
+    if (!key || !key.trim()) {
+      res.status(400).json({ error: 'RustFS object key is required.' });
+      return;
+    }
+    if (!rustfsService.isConfigured()) {
+      res.status(409).json({
+        error: 'RustFS is not configured. Set RUSTFS_ENDPOINT, RUSTFS_BUCKET, RUSTFS_ACCESS_KEY, and RUSTFS_SECRET_KEY.',
+      });
+      return;
+    }
+    const safeKey = rustfsService.validateObjectKey(key);
+    const lower = safeKey.toLowerCase();
+    if (!lower.endsWith('.onnx') && !lower.endsWith('.pt') && !lower.endsWith('.pth')) {
+      res.status(400).json({ error: 'Only .onnx, .pt, and .pth objects can be inspected as models.' });
+      return;
+    }
+
+    const filename = path.basename(safeKey);
+    const localCachePath = safeResolveIn(MODELS_DIR, `${Date.now()}_${filename}`);
+    const sizeBytes = await rustfsService.downloadToFile(safeKey, localCachePath);
+
+    const model = await inspectAndPersistModel(localCachePath, filename, sizeBytes, {
+      storageBackend: 'rustfs',
+      objectKey: safeKey,
+    });
+
+    const log = store.addLog({
+      level: 'INFO',
+      source: 'Express BE',
+      message: `Loaded ${model.framework} model "${model.filename}" from RustFS (${safeKey}, ${model.totalLayers} ops)`,
+    });
+    broadcastToClients('LOG_EVENT', log);
+    res.status(201).json({ model });
+  } catch (err) {
+    res.status(400).json({ error: `Failed to load model from RustFS: ${(err as Error).message}` });
+  }
+});
+
+// Upload a real .onnx, .pt, or .pth binary model (stored in RustFS when configured + local cache for worker)
 app.post(
   '/api/models/upload',
   requireAuth,
@@ -681,12 +825,33 @@ app.post(
       const filePath = safeResolveIn(MODELS_DIR, `${Date.now()}_${rawName}`);
       fs.writeFileSync(filePath, buf);
 
-      const model = await inspectAndPersistModel(filePath, rawName, buf.length);
+      let storageBackend: 'rustfs' | 'local' = 'local';
+      let objectKey: string | null = null;
+      if (rustfsService.isConfigured()) {
+        try {
+          const key = rustfsService.sanitizeObjectKey('models', `${Date.now()}_${rawName}`);
+          const uploaded = await rustfsService.uploadBuffer(key, buf, 'application/octet-stream');
+          storageBackend = 'rustfs';
+          objectKey = uploaded.key;
+        } catch (err) {
+          const warnLog = store.addLog({
+            level: 'WARN',
+            source: 'Express BE',
+            message: `Saved "${rawName}" locally; RustFS upload failed: ${(err as Error).message}`,
+          });
+          broadcastToClients('LOG_EVENT', warnLog);
+        }
+      }
+
+      const model = await inspectAndPersistModel(filePath, rawName, buf.length, {
+        storageBackend,
+        objectKey,
+      });
 
       const log = store.addLog({
         level: 'INFO',
         source: 'Express BE',
-        message: `Parsed ${model.framework} model "${model.filename}" (${model.totalLayers} operators, ${model.fusibleLayers} fusible pairs, ${model.sizeMb} MB)`,
+        message: `Parsed ${model.framework} model "${model.filename}" (${model.totalLayers} operators, ${model.sizeMb} MB)${objectKey ? ` • Stored in RustFS: ${objectKey}` : ''}`,
       });
       broadcastToClients('LOG_EVENT', log);
       res.status(201).json({ model });
@@ -709,6 +874,17 @@ app.post('/api/models/build-trt', requireAuth, async (req, res) => {
     const model = modelsList.find((m) => m.id === modelId);
     if (!model) {
       res.status(404).json({ error: 'Upload or load a .onnx or .pt model first.' });
+      return;
+    }
+
+    let sourcePath = model.filePath;
+    if ((!sourcePath || !fs.existsSync(sourcePath)) && model.objectKey && rustfsService.isConfigured()) {
+      const hydratedPath = safeResolveIn(MODELS_DIR, `${Date.now()}_${model.filename}`);
+      await rustfsService.downloadToFile(model.objectKey, hydratedPath);
+      sourcePath = hydratedPath;
+    }
+    if (!sourcePath || !fs.existsSync(sourcePath)) {
+      res.status(404).json({ error: 'Model binary unavailable on disk or RustFS.' });
       return;
     }
 
@@ -740,7 +916,7 @@ app.post('/api/models/build-trt', requireAuth, async (req, res) => {
 
     const dispatched = workerManager.sendCommand('CMD_BUILD_TRT', {
       modelId: model.id,
-      filePath: model.filePath,
+      filePath: sourcePath,
       precision: precision || 'FP16',
       workspaceMb: workspaceMb || 2048,
       dynamicShapes: dynamicShapes || '',
@@ -760,21 +936,61 @@ app.post('/api/models/build-trt', requireAuth, async (req, res) => {
 app.get('/api/models/:id/export-onnx', requireAuth, async (req, res) => {
   const list = await store.listModels();
   const model = list.find((m) => m.id === req.params.id);
-  if (!model || !fs.existsSync(model.filePath)) {
-    res.status(404).json({ error: 'Model binary not found on disk.' });
+  if (!model) {
+    res.status(404).json({ error: 'Model record not found.' });
     return;
   }
-  res.download(model.filePath, model.filename);
+  if (model.filePath && fs.existsSync(model.filePath)) {
+    res.download(model.filePath, model.filename);
+    return;
+  }
+  if (model.objectKey && rustfsService.isConfigured()) {
+    try {
+      const obj = await rustfsService.getObjectStream(model.objectKey);
+      const safeFilename = path.basename(model.filename).replace(/[^a-zA-Z0-9._-]/g, '_');
+      res.setHeader('Content-Type', obj.contentType || 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (obj.contentLength) res.setHeader('Content-Length', String(obj.contentLength));
+      obj.stream.pipe(res);
+      return;
+    } catch (err) {
+      res.status(502).json({ error: `Failed to stream model from RustFS: ${(err as Error).message}` });
+      return;
+    }
+  }
+  res.status(404).json({ error: 'Model binary not found on disk or RustFS.' });
 });
 
 app.get('/api/models/:id/export-engine', requireAuth, async (req, res) => {
   const list = await store.listModels();
   const model = list.find((m) => m.id === req.params.id);
-  if (!model || !model.enginePath || !fs.existsSync(model.enginePath)) {
-    res.status(404).json({ error: 'Compiled TensorRT .engine file not found on disk.' });
+  if (!model) {
+    res.status(404).json({ error: 'Model record not found.' });
     return;
   }
-  res.download(model.enginePath, path.basename(model.enginePath));
+  if (model.enginePath && fs.existsSync(model.enginePath)) {
+    res.download(model.enginePath, path.basename(model.enginePath));
+    return;
+  }
+  if (model.engineObjectKey && rustfsService.isConfigured()) {
+    try {
+      const obj = await rustfsService.getObjectStream(model.engineObjectKey);
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${path.basename(model.engineObjectKey)}"`,
+      );
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (obj.contentLength) res.setHeader('Content-Length', String(obj.contentLength));
+      obj.stream.pipe(res);
+      return;
+    } catch (err) {
+      res.status(502).json({ error: `Failed to stream .engine from RustFS: ${(err as Error).message}` });
+      return;
+    }
+  }
+  res.status(404).json({ error: 'Compiled TensorRT .engine file not found on disk or RustFS.' });
 });
 
 app.get('/api/telemetry', requireAuth, (_req, res) => {
@@ -809,12 +1025,140 @@ app.get('/api/telemetry/export-nsys', requireAuth, async (req: AuthenticatedRequ
     res.download(latestWithFile.nsysReportPath, path.basename(latestWithFile.nsysReportPath));
     return;
   }
+  const latestRemote = runs.find((r) => r.nsysObjectKey);
+  if (latestRemote?.nsysObjectKey && rustfsService.isConfigured()) {
+    try {
+      const obj = await rustfsService.getObjectStream(latestRemote.nsysObjectKey);
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${path.basename(latestRemote.nsysObjectKey)}"`,
+      );
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (obj.contentLength) res.setHeader('Content-Length', String(obj.contentLength));
+      obj.stream.pipe(res);
+      return;
+    } catch (err) {
+      res.status(502).json({ error: `Failed to stream .nsys-rep from RustFS: ${(err as Error).message}` });
+      return;
+    }
+  }
   if (runs.length === 0) {
     res.status(404).json({ error: 'No Nsight profiling captures recorded yet.' });
     return;
   }
   res.setHeader('Content-Disposition', 'attachment; filename="tensorstreamer_profiling_runs.json"');
   res.json({ generatedAt: new Date().toISOString(), worker: store.getWorker(), runs });
+});
+
+// ----------------- RUSTFS OBJECT STORAGE ROUTES -----------------
+
+const ALLOWED_STORAGE_PREFIXES = new Set([
+  'files',
+  'models',
+  'engines',
+  'profiles',
+  'workspaces',
+  'datasets',
+]);
+
+app.get('/api/storage/objects', requireAuth, async (req, res) => {
+  const prefix = typeof req.query['prefix'] === 'string' ? req.query['prefix'].trim() : '';
+  const status = rustfsService.getStatus();
+  if (!status.configured) {
+    res.json({ status, objects: [] });
+    return;
+  }
+  try {
+    const objects = await rustfsService.listObjects(prefix || undefined);
+    res.json({ status: rustfsService.getStatus(), objects });
+  } catch (err) {
+    res.status(502).json({
+      status: rustfsService.getStatus(),
+      objects: [],
+      error: (err as Error).message,
+    });
+  }
+});
+
+app.post(
+  '/api/storage/upload',
+  requireAuth,
+  express.raw({ type: 'application/octet-stream', limit: '500mb' }),
+  async (req, res) => {
+    try {
+      if (!rustfsService.isConfigured()) {
+        res.status(409).json({
+          error:
+            'RustFS is not configured. Set RUSTFS_ENDPOINT, RUSTFS_BUCKET, RUSTFS_ACCESS_KEY, and RUSTFS_SECRET_KEY.',
+        });
+        return;
+      }
+      const rawName = String(req.headers['x-filename'] || 'artifact.bin');
+      const rawPrefix = String(req.headers['x-prefix'] || 'files').toLowerCase();
+      const prefix = ALLOWED_STORAGE_PREFIXES.has(rawPrefix) ? rawPrefix : 'files';
+      const buf = req.body as Buffer;
+      if (!Buffer.isBuffer(buf) || buf.length === 0) {
+        res.status(400).json({ error: 'Empty file payload.' });
+        return;
+      }
+      const key = rustfsService.sanitizeObjectKey(prefix, `${Date.now()}_${rawName}`);
+      const uploaded = await rustfsService.uploadBuffer(key, buf, 'application/octet-stream');
+      const log = store.addLog({
+        level: 'INFO',
+        source: 'Express BE',
+        message: `Uploaded artifact "${rawName}" to RustFS (${uploaded.bucket}/${uploaded.key})`,
+      });
+      broadcastToClients('LOG_EVENT', log);
+      res.status(201).json({ uploaded });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  },
+);
+
+app.get('/api/storage/download', requireAuth, async (req, res) => {
+  try {
+    const rawKey = String(req.query['key'] || '');
+    if (!rustfsService.isConfigured()) {
+      res.status(409).json({ error: 'RustFS is not configured.' });
+      return;
+    }
+    const safeKey = rustfsService.validateObjectKey(rawKey);
+    const obj = await rustfsService.getObjectStream(safeKey);
+    res.setHeader('Content-Type', obj.contentType || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${path.basename(safeKey)}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (obj.contentLength) res.setHeader('Content-Length', String(obj.contentLength));
+    obj.stream.pipe(res);
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+app.delete('/api/storage/object', requireAuth, async (req, res) => {
+  try {
+    const { key } = req.body as { key?: string };
+    if (!key) {
+      res.status(400).json({ error: 'Object key is required.' });
+      return;
+    }
+    if (!rustfsService.isConfigured()) {
+      res.status(409).json({ error: 'RustFS is not configured.' });
+      return;
+    }
+    const safeKey = rustfsService.validateObjectKey(key);
+    await rustfsService.deleteObject(safeKey);
+    const log = store.addLog({
+      level: 'INFO',
+      source: 'Express BE',
+      message: `Deleted RustFS object: ${safeKey}`,
+    });
+    broadcastToClients('LOG_EVENT', log);
+    res.json({ deleted: true, key: safeKey });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
 });
 
 app.get('/api/logs', requireAuth, async (req, res) => {
@@ -849,6 +1193,22 @@ app.post('/api/logs/clear', requireAuth, async (_req, res) => {
 
 async function startServer(): Promise<void> {
   workerManager.start();
+
+  rustfsService
+    .probeAndEnsureBucket()
+    .then((st) => {
+      if (st.configured) {
+        const log = store.addLog({
+          level: st.connected ? 'INFO' : 'WARN',
+          source: 'Express BE',
+          message: st.connected
+            ? `RustFS object storage connected (bucket: ${st.bucket}, endpoint: ${st.endpoint})`
+            : `RustFS unreachable (${st.error}) — using local disk storage fallback`,
+        });
+        broadcastToClients('LOG_EVENT', log);
+      }
+    })
+    .catch(() => {});
 
   if (process.env['NODE_ENV'] !== 'production') {
     const vite = await createViteServer({

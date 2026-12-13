@@ -1,6 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
+import fs from 'fs';
 import path from 'path';
 import readline from 'readline';
+import { rustfsService } from './rustfs.ts';
 import { store } from './store.ts';
 import type { NsightStreamEvent, TelemetrySnapshot, WorkerCapabilities } from '../src/types/studio.ts';
 
@@ -287,15 +289,46 @@ class InternalWorkerManager {
           pending.resolve(res);
         }
       } else if (msg.type === 'BUILD_TRT_PROGRESS') {
-        this.broadcast('BUILD_TRT_PROGRESS', p);
         if (p['done'] && !p['error'] && p['modelId'] && p['enginePath']) {
           const rawPrec = String(p['precision'] || 'FP16');
           const prec: 'FP32' | 'FP16' | 'INT8' =
             rawPrec === 'FP32' || rawPrec === 'INT8' ? rawPrec : 'FP16';
-          store
-            .updateModelEngine(String(p['modelId']), prec, String(p['enginePath']))
-            .catch(() => {});
+          const modelId = String(p['modelId']);
+          const enginePath = String(p['enginePath']);
+
+          if (rustfsService.isConfigured() && fs.existsSync(enginePath)) {
+            const engineKey = rustfsService.sanitizeObjectKey('engines', path.basename(enginePath));
+            rustfsService
+              .uploadFile(engineKey, enginePath, 'application/octet-stream')
+              .then(async (uploaded) => {
+                await store.updateModelEngine(modelId, prec, enginePath, uploaded.key);
+                const log = store.addLog({
+                  level: 'INFO',
+                  source: 'Express BE',
+                  message: `Uploaded TensorRT engine to RustFS (${uploaded.bucket}/${uploaded.key})`,
+                });
+                this.broadcast('LOG_EVENT', log);
+                this.broadcast('BUILD_TRT_PROGRESS', {
+                  ...p,
+                  engineObjectKey: uploaded.key,
+                });
+              })
+              .catch((err: Error) => {
+                store.updateModelEngine(modelId, prec, enginePath).catch(() => {});
+                const log = store.addLog({
+                  level: 'WARN',
+                  source: 'Express BE',
+                  message: `Engine built locally; RustFS upload failed: ${err.message}`,
+                });
+                this.broadcast('LOG_EVENT', log);
+                this.broadcast('BUILD_TRT_PROGRESS', p);
+              });
+            return;
+          }
+
+          store.updateModelEngine(modelId, prec, enginePath).catch(() => {});
         }
+        this.broadcast('BUILD_TRT_PROGRESS', p);
       } else if (msg.type === 'PIPELINE_STATUS' || msg.type === 'PIPELINE_STATS') {
         const wsId = String(p['workspaceId'] || '');
         if (wsId && msg.type === 'PIPELINE_STATUS') {
