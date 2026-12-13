@@ -22,25 +22,82 @@
 
 ## Screenshots
 
-### 1. Workspaces & 10 Starter Presets Hub
-Manage saved pipelines, clone or export workspace graphs as JSON, or launch immediately from **10 curated starter presets** spanning Simple to Advanced multi-stream architectures.
+### Main Workspace — Cascaded PGIE + SGIE + TensorRT ReID Pipeline
+Compose, validate, and execute multi-stage NVIDIA CUDA, TensorRT, and DeepStream DAGs on a Fluent UI Light engineering grid-line canvas (`#F8FAFC` / `#E2E8F0`) with **42 typed nodes**, strict port-type interconnect validation (`NVMM Stream`, `CUDA Memory`, `Tensor NCHW`, `JSON Metadata`), per-node parameter drawers, and an Nsight GPU timeline dock.
 
-![Workspaces and Starter Presets Hub](./docs/workspaces_hub.jpg)
+![TensorStreamer Main Canvas — Cascaded PGIE + SGIE + TensorRT ReID](./docs/00_hero_cascaded_pgie_sgie_reid.png)
 
-### 2. Visual Node Graph Editor (`42` Typed Nodes — Light Grid-Line Canvas)
-Compose execution DAGs on a clean light engineering grid-line canvas (`#F8FAFC` / `#E2E8F0` lines) using **42 nodes** across `Sources`, `DeepStream`, `CUDA Kernels (.cu)`, `TensorRT`, and `Sinks & Outputs`. Every node features an n8n-style left icon tile, pastel category strip, node-level parameter editor, live inline `.cu` compiler, and strict port-type interconnect validation (`NVMM Stream`, `CUDA Memory`, `Tensor NCHW`, `JSON Metadata`).
+### Feature & Pipeline Preset Gallery
 
-![Node Editor Execution Canvas](./docs/node_editor_canvas.jpg)
-
-### 3. Netron-Style Model Inspector & TensorRT `.engine` Builder (Light Dot-Grid Viewer)
-Load `.onnx` or `.pt`/`.pth` models from upload or local disk, visualize full multi-branch operator topologies on a light dot-grid canvas (`#F8FAFC` / `#CBD5E1` dots) using `@dagrejs/dagre` Sugiyama DAG layout without node overlap, analyze fusible `Conv+Activation` pairs, and compile optimized FP32/FP16/INT8 `.engine` binaries.
-
-![Model Inspector and TensorRT Converter](./docs/model_inspector_netron.jpg)
-
-### 4. Resource Monitor & Nsight Systems Profiling
-Monitor live NVML GPU utilization, VRAM allocation, temperature, power draw, PCIe H2D/D2H throughput, Nsight CUDA stream concurrency swimlanes, host capability matrix, and persisted `nsys` profiling runs.
-
-![Resource Monitoring and Nsight Telemetry](./docs/nsight_telemetry.jpg)
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/01_preset_video_transcode_nvosd.png" alt="01 Video Transcode and NvOSD Passthrough" width="100%" />
+      <br />
+      <strong>01 · Video Transcode &amp; NvOSD Passthrough</strong>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/02_preset_rtsp_json_detections.png" alt="02 Live RTSP Stream to JSON Detections" width="100%" />
+      <br />
+      <strong>02 · Live RTSP Stream to JSON Detections</strong>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/03_preset_cuda_color_bilateral.png" alt="03 CUDA Color Convert and Bilateral Filter" width="100%" />
+      <br />
+      <strong>03 · CUDA Color Convert &amp; Bilateral Filter</strong>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/04_preset_tensorrt_fp16_nms.png" alt="04 TensorRT FP16 Object Detection and NMS" width="100%" />
+      <br />
+      <strong>04 · TensorRT FP16 Object Detection + NMS</strong>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/05_preset_zerocopy_v4l2_cuda_bridge.png" alt="05 Zero-Copy V4L2 and Custom CUDA Kernel Bridge" width="100%" />
+      <br />
+      <strong>05 · Zero-Copy V4L2 + Custom CUDA Kernel Bridge</strong>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/06_preset_int8_entropy_calibration.png" alt="06 INT8 Entropy Calibration and Quantized Inference" width="100%" />
+      <br />
+      <strong>06 · INT8 Entropy Calibration &amp; Quantized Inference</strong>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/07_preset_smart_city_tracking_roi.png" alt="07 Smart City Tracking and ROI Line-Crossing" width="100%" />
+      <br />
+      <strong>07 · Smart City Tracking &amp; ROI Line-Crossing</strong>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/08_preset_optical_flow_canny.png" alt="08 Optical Flow NVOF and Canny Dual-Branch CUDA" width="100%" />
+      <br />
+      <strong>08 · Optical Flow (NVOF) + Canny Dual-Branch CUDA</strong>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/09_preset_autonomous_perception_ensemble.png" alt="10 Autonomous Perception Multi-Stream Ensemble" width="100%" />
+      <br />
+      <strong>10 · Autonomous Perception Multi-Stream Ensemble</strong>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/10_model_inspector_netron_trt.png" alt="Netron-Style ONNX and PyTorch Model Inspector and TensorRT Converter" width="100%" />
+      <br />
+      <strong>Netron-Style Model Inspector &amp; TensorRT Converter</strong>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="./docs/11_resource_monitor_nsight_telemetry.png" alt="Resource Monitoring Nsight Timeline and Host Capability Matrix" width="60%" />
+      <br />
+      <strong>Resource Monitoring, Nsight Systems Timeline &amp; Host Runtime Capabilities</strong>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -64,11 +121,11 @@ Monitor live NVML GPU utilization, VRAM allocation, temperature, power draw, PCI
 tensorstreamer/
 ├── deploy/
 │   └── TensorStreamer_Colab_Runner.ipynb   # Google Colab GPU setup & tunnel runner
-├── docs/                                 # README screenshots & architecture assets
-│   ├── workspaces_hub.jpg
-│   ├── node_editor_canvas.jpg
-│   ├── model_inspector_netron.jpg
-│   └── nsight_telemetry.jpg
+├── docs/                                 # README screenshots & gallery assets (12 PNGs)
+│   ├── 00_hero_cascaded_pgie_sgie_reid.png
+│   ├── 01_preset_video_transcode_nvosd.png
+│   ├── ...
+│   └── 11_resource_monitor_nsight_telemetry.png
 ├── data/
 │   ├── models/                           # Uploaded/local .onnx, .pt, and compiled .engine files
 │   └── profiles/                         # Captured Nsight Systems (.nsys-rep) traces
