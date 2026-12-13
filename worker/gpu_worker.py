@@ -1346,7 +1346,38 @@ class WorkerRuntime:
             def table_cols(tbl: str) -> set:
                 return {r[1] for r in cur.execute(f"PRAGMA table_info({tbl})").fetchall()}
 
-            # 1. CUDA Kernels
+            # 1. NVTX Pipeline Stage Ranges (read first so kernels inside TRT:: / ONNX:: ranges can be tagged accurately)
+            win_start_ns: Optional[float] = None
+            win_end_ns: Optional[float] = None
+            infer_ranges: List[Tuple[float, float]] = []
+            if "NVTX_EVENTS" in tables:
+                cols = table_cols("NVTX_EVENTS")
+                if "start" in cols and "end" in cols:
+                    text_expr = "text" if "text" in cols else "NULL"
+                    tid_expr = "textId" if "textId" in cols else "NULL"
+                    q = f"SELECT start, end, {text_expr}, {tid_expr} FROM NVTX_EVENTS WHERE end IS NOT NULL AND end > start"
+                    for start_ns, end_ns, txt, tid in cur.execute(q).fetchall():
+                        label = txt or (str_map.get(tid, "") if isinstance(tid, int) else "")
+                        if not label:
+                            continue
+                        s_label = str(label)
+                        if s_label == "__tv_pipeline_window__":
+                            win_start_ns = float(start_ns)
+                            win_end_ns = float(end_ns)
+                            continue
+                        if s_label.startswith(("TRT::", "ONNX::", "TRT-Fallback::")):
+                            infer_ranges.append((float(start_ns), float(end_ns)))
+                        raw_items.append({
+                            "start_ns": float(start_ns),
+                            "end_ns": float(end_ns),
+                            "lane": "NVTX Pipeline Stages",
+                            "label": s_label[:48],
+                            "color": "amber",
+                            "kind": "nvtx",
+                            "details": f"NVTX Range: {s_label}",
+                        })
+
+            # 2. CUDA Kernels
             if "CUPTI_ACTIVITY_KIND_KERNEL" in tables:
                 cols = table_cols("CUPTI_ACTIVITY_KIND_KERNEL")
                 name_col = "shortName" if "shortName" in cols else ("demangledName" if "demangledName" in cols else None)
@@ -1356,6 +1387,7 @@ class WorkerRuntime:
                 sel_cols.append(stream_col if stream_col else "0")
                 sel_cols.append("gridX, gridY, gridZ, blockX, blockY, blockZ" if {"gridX", "blockX"}.issubset(cols) else "0,0,0,0,0,0")
                 q = f"SELECT {', '.join(sel_cols)} FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE end >= start"
+                infer_kw = ("trt", "myelin", "cask", "cutlass", "cudnn", "cublas", "gemm", "convolve", "turing_", "ampere_", "volta_", "sm75_", "sm80_", "sm86_", "sm89_")
                 for row in cur.execute(q).fetchall():
                     start_ns, end_ns, name_ref, stream_id, gx, gy, gz, bx, by, bz = row
                     k_name = str_map.get(name_ref, str(name_ref or "cuda_kernel")) if isinstance(name_ref, int) else str(name_ref or "cuda_kernel")
@@ -1364,17 +1396,20 @@ class WorkerRuntime:
                     if "::" in short:
                         short = short.split("::")[-1]
                     grid_info = f"grid=({gx},{gy},{gz}) block=({bx},{by},{bz})" if gx else ""
+                    k_low = k_name.lower()
+                    in_infer_nvtx = any(rs <= float(start_ns) <= re_ for rs, re_ in infer_ranges)
+                    is_infer_kernel = any(kw in k_low for kw in infer_kw) or (in_infer_nvtx and "tv_resize" not in k_low)
                     raw_items.append({
                         "start_ns": float(start_ns),
                         "end_ns": float(end_ns),
                         "lane": f"CUDA Stream {stream_id}",
                         "label": short[:48] or "cuda_kernel",
-                        "color": "orange" if "trt" in k_name.lower() or "cutlass" in k_name.lower() or "gemm" in k_name.lower() else "blue",
+                        "color": "orange" if is_infer_kernel else "blue",
                         "kind": "kernel",
                         "details": f"{k_name} {grid_info}".strip(),
                     })
 
-            # 2. CUDA Memcpy (H2D / D2H / DtoD)
+            # 3. CUDA Memcpy (H2D / D2H / DtoD)
             if "CUPTI_ACTIVITY_KIND_MEMCPY" in tables:
                 cols = table_cols("CUPTI_ACTIVITY_KIND_MEMCPY")
                 kind_col = "copyKind" if "copyKind" in cols else "0"
@@ -1404,37 +1439,10 @@ class WorkerRuntime:
                         "details": f"Stream {stream_id} • {kind_str} • {int(nbytes or 0)} bytes",
                     })
 
-            # 3. NVTX Pipeline Stage Ranges
-            win_start_ns: Optional[float] = None
-            win_end_ns: Optional[float] = None
-            if "NVTX_EVENTS" in tables:
-                cols = table_cols("NVTX_EVENTS")
-                if "start" in cols and "end" in cols:
-                    text_expr = "text" if "text" in cols else "NULL"
-                    tid_expr = "textId" if "textId" in cols else "NULL"
-                    q = f"SELECT start, end, {text_expr}, {tid_expr} FROM NVTX_EVENTS WHERE end IS NOT NULL AND end > start"
-                    for start_ns, end_ns, txt, tid in cur.execute(q).fetchall():
-                        label = txt or (str_map.get(tid, "") if isinstance(tid, int) else "")
-                        if not label:
-                            continue
-                        if str(label) == "__tv_pipeline_window__":
-                            win_start_ns = float(start_ns)
-                            win_end_ns = float(end_ns)
-                            continue
-                        raw_items.append({
-                            "start_ns": float(start_ns),
-                            "end_ns": float(end_ns),
-                            "lane": "NVTX Pipeline Stages",
-                            "label": str(label)[:48],
-                            "color": "amber",
-                            "kind": "nvtx",
-                            "details": f"NVTX Range: {label}",
-                        })
-
             if not raw_items:
                 return []
 
-            # Filter out cold NVRTC JIT warmup events before __tv_pipeline_window__ when present
+            # Filter out cold NVRTC JIT / engine warmup events before __tv_pipeline_window__ when present
             if win_start_ns is not None and win_end_ns is not None:
                 windowed = [
                     item
@@ -1450,7 +1458,11 @@ class WorkerRuntime:
                 t_min = min(item["start_ns"] for item in raw_items)
 
             raw_items.sort(key=lambda x: x["start_ns"])
-            for idx, item in enumerate(raw_items[:120]):
+            # Keep all NVTX stages and up to 360 GPU kernel/memcpy events so long TRT/ONNX graphs don't clip Sink/D2H
+            nvtx_items = [it for it in raw_items if it["kind"] == "nvtx"]
+            gpu_items = [it for it in raw_items if it["kind"] != "nvtx"][:360]
+            capped_items = sorted(nvtx_items + gpu_items, key=lambda x: x["start_ns"])
+            for idx, item in enumerate(capped_items):
                 start_ms = round(max(0.0, (item["start_ns"] - t_min) / 1e6), 4)
                 dur_ms = round(max(0.001, (item["end_ns"] - item["start_ns"]) / 1e6), 4)
                 events.append({
@@ -1575,7 +1587,38 @@ class WorkerRuntime:
 
         report_base = out_dir / f"{slug}_{int(time.time())}"
 
-        # Build a real multi-stream CUDA/TensorRT target script mirroring all graph nodes
+        def _resolve_model_file(raw_path: str) -> str:
+            if not raw_path:
+                return ""
+            p = Path(raw_path)
+            if p.exists():
+                return str(p.resolve())
+            p2 = (Path.cwd() / raw_path).resolve()
+            if p2.exists():
+                return str(p2)
+            p3 = (Path.cwd() / "data" / "models" / p.name).resolve()
+            if p3.exists():
+                return str(p3)
+            return ""
+
+        # Extract realistic frame dimensions & batch size from graph parameters
+        prof_w, prof_h, prof_batch = 640, 360, 1
+        for n in ordered_nodes:
+            ndata = n.get("data", {})
+            params = ndata.get("params") or {}
+            res_str = str(params.get("resolution") or "")
+            m_res = re.match(r"^\s*(\d+)\s*[xX]\s*(\d+)", res_str)
+            if m_res:
+                prof_w = max(320, min(1920, int(m_res.group(1))))
+                prof_h = max(240, min(1080, int(m_res.group(2))))
+            try:
+                bs_val = int(params.get("batchSize") or 0)
+                if bs_val > prof_batch:
+                    prof_batch = min(4, bs_val)
+            except Exception:
+                pass
+
+        # Build a real multi-stream CUDA/TensorRT/ONNX target script mirroring all graph nodes
         with tempfile.TemporaryDirectory() as tmpdir:
             target_py = Path(tmpdir) / "nsys_target.py"
             lines = [
@@ -1596,7 +1639,7 @@ class WorkerRuntime:
                 "    '2': cp.cuda.Stream(non_blocking=True),",
                 "}",
                 "reg = CudaKernelRegistry()",
-                "W, H = 640, 360",
+                f"W, H, BATCH = {prof_w}, {prof_h}, {prof_batch}",
                 "host_in = np.random.randint(0, 255, (H, W, 3), dtype=np.uint8)",
                 "d_rgb_a = cp.asarray(host_in)",
                 "d_rgb_b = cp.empty_like(d_rgb_a)",
@@ -1604,16 +1647,86 @@ class WorkerRuntime:
                 "d_uv = cp.empty((H // 2, W), dtype=cp.uint8)",
                 "d_flow_uv = cp.empty((H, W, 2), dtype=cp.float32)",
                 "d_crop = cp.empty((256, 128, 3), dtype=cp.uint8)",
-                "d_nchw = cp.empty((1, 3, 640, 640), dtype=cp.float32)",
-                "d_f16_bits = cp.empty((1, 3, 640, 640), dtype=cp.uint16)",
+                "d_nchw = cp.empty((BATCH, 3, 640, 640), dtype=cp.float32)",
+                "d_f16_bits = cp.empty((BATCH, 3, 640, 640), dtype=cp.uint16)",
+                "d_scores = cp.linspace(0.05, 0.98, 8400, dtype=cp.float32)",
+                "d_boxes = cp.random.uniform(10.0, 600.0, (64, 4)).astype(cp.float32)",
+                "d_feat_a = cp.random.randn(64, 256).astype(cp.float32)",
+                "d_feat_w = cp.random.randn(256, 512).astype(cp.float32)",
                 "d_logits = cp.ones((1, 16), dtype=cp.float32)",
                 "d_probs = cp.empty((1, 16), dtype=cp.float32)",
                 "d_depth = cp.linspace(0.5, 10.0, 180 * 320, dtype=cp.float32).reshape(180, 320)",
                 "d_depth_rgb = cp.empty((180, 320, 3), dtype=cp.uint8)",
-                # Pre-compile & warm up all built-in CUDA kernels outside __tv_pipeline_window__
+                "d_meta_bytes = cp.zeros((1024,), dtype=cp.uint32)",
+                # Pre-compile & warm up all built-in CUDA kernels + engines outside __tv_pipeline_window__
                 "for _kname in ('tv_rgb_to_nv12', 'tv_nv12_to_rgb', 'tv_bilateral_filter', 'tv_sobel_canny_edge', 'tv_perspective_warp', 'tv_optical_flow_gradient', 'tv_roi_crop_bilinear', 'tv_resize_nchw_pack', 'tv_precision_cast_f32_to_f16bits', 'tv_softmax_rows', 'tv_tensor_unpack_hwc', 'tv_depth_colormap'):",
                 "    reg.get_builtin(_kname)",
                 "reg.get_builtin('tv_resize_nchw_pack')(grid_2d(640, 640, 16, 16)[0], (16, 16, 1), (d_rgb_a, d_nchw[0], W, H, 640, 640))",
+                "_ = cp.matmul(d_feat_a, d_feat_w)",
+                "_ = cp.argsort(d_scores)",
+                "_trt_runners = {}",
+                "_ort_runners = {}",
+            ]
+
+            # Pre-load & warm up any real TensorRT .engine or ONNX .onnx models BEFORE __tv_pipeline_window__
+            for idx_n, n in enumerate(ordered_nodes):
+                ndata = n.get("data", {})
+                n_cat = str(ndata.get("category") or "")
+                tpl_id = str(ndata.get("templateId") or "")
+                params = ndata.get("params") or {}
+                model_path = _resolve_model_file(str(params.get("modelPath") or "").strip())
+                stream_raw = str(params.get("cudaStreamId") or "Stream_0")
+                stream_key = "1" if "1" in stream_raw else ("2" if "2" in stream_raw else "0")
+
+                if model_path and (n_cat == "tensorrt" or tpl_id in ("lib-ds-nvinfer", "lib-ds-sgie")):
+                    if model_path.endswith(".engine") and self.probe["capabilities"].get("tensorrt"):
+                        lines += [
+                            "try:",
+                            "    import tensorrt as trt",
+                            f"    with open({model_path!r}, 'rb') as _ef:",
+                            f"        _eng_{idx_n} = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(_ef.read())",
+                            f"    if _eng_{idx_n} is not None:",
+                            f"        _ctx_{idx_n} = _eng_{idx_n}.create_execution_context()",
+                            f"        _bufs_{idx_n} = []",
+                            f"        for _i in range(_eng_{idx_n}.num_io_tensors):",
+                            f"            _nm = _eng_{idx_n}.get_tensor_name(_i)",
+                            f"            if _eng_{idx_n}.get_tensor_mode(_nm) == trt.TensorIOMode.INPUT:",
+                            f"                _raw = tuple(int(d) for d in _eng_{idx_n}.get_tensor_shape(_nm))",
+                            f"                if any(d < 0 for d in _raw):",
+                            "                    try:",
+                            f"                        _prof = _eng_{idx_n}.get_tensor_profile_shape(_nm, 0)[1]",
+                            "                    except Exception:",
+                            "                        _prof = _raw",
+                            "                    _defs = (BATCH, 3, 640, 640)",
+                            "                    _in_shp = tuple(int(_raw[k]) if _raw[k] >= 0 else (int(_prof[k]) if k < len(_prof) and int(_prof[k]) > 0 else (_defs[k] if k < len(_defs) else 1)) for k in range(len(_raw)))",
+                            f"                    _ctx_{idx_n}.set_input_shape(_nm, _in_shp)",
+                            f"        for _i in range(_eng_{idx_n}.num_io_tensors):",
+                            f"            _nm = _eng_{idx_n}.get_tensor_name(_i)",
+                            f"            _shp = tuple(max(1, int(d)) for d in _ctx_{idx_n}.get_tensor_shape(_nm))",
+                            f"            _b = cp.zeros(_shp, dtype=trt.nptype(_eng_{idx_n}.get_tensor_dtype(_nm)))",
+                            f"            _bufs_{idx_n}.append((_nm, _b))",
+                            f"            _ctx_{idx_n}.set_tensor_address(_nm, _b.data.ptr)",
+                            f"        with streams[{stream_key!r}]:",
+                            f"            _ctx_{idx_n}.execute_async_v3(streams[{stream_key!r}].ptr)",
+                            f"        _trt_runners[{idx_n}] = (_ctx_{idx_n}, _bufs_{idx_n})",
+                            "except Exception:",
+                            "    pass",
+                        ]
+                    elif model_path.endswith(".onnx"):
+                        lines += [
+                            "try:",
+                            "    import onnxruntime as ort",
+                            f"    _sess_{idx_n} = ort.InferenceSession({model_path!r}, providers=['CUDAExecutionProvider', 'CPUExecutionProvider'])",
+                            f"    _in_meta_{idx_n} = _sess_{idx_n}.get_inputs()[0]",
+                            f"    _in_shp_{idx_n} = tuple(int(d) if isinstance(d, int) and d > 0 else (BATCH if idx_d == 0 else (3 if idx_d == 1 else 640)) for idx_d, d in enumerate(_in_meta_{idx_n}.shape))",
+                            f"    _in_np_{idx_n} = np.random.rand(*_in_shp_{idx_n}).astype(np.float16 if 'float16' in str(_in_meta_{idx_n}.type) else np.float32)",
+                            f"    _sess_{idx_n}.run(None, {{_in_meta_{idx_n}.name: _in_np_{idx_n}}})",
+                            f"    _ort_runners[{idx_n}] = (_sess_{idx_n}, _in_meta_{idx_n}.name, _in_np_{idx_n})",
+                            "except Exception:",
+                            "    pass",
+                        ]
+
+            lines += [
                 "cp.cuda.Device().synchronize()",
                 "with annotate('__tv_pipeline_window__'):",
             ]
@@ -1627,48 +1740,140 @@ class WorkerRuntime:
                 stream_raw = str(params.get("cudaStreamId") or "Stream_0")
                 stream_key = "1" if "1" in stream_raw else ("2" if "2" in stream_raw else "0")
                 cuda_code = str(ndata.get("cudaCode") or "").strip()
-                model_path = str(params.get("modelPath") or "").strip()
 
-                if (n_cat == "tensorrt" or tpl_id in ("lib-ds-nvinfer", "lib-ds-sgie")) and model_path.endswith(".engine") and os.path.exists(model_path) and self.probe["capabilities"].get("tensorrt"):
-                    lines += [
-                        f"    with annotate({('TRT::' + n_label)!r}):",
-                        "        import tensorrt as trt",
-                        f"        with open({model_path!r}, 'rb') as _ef:",
-                        "            _eng = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(_ef.read())",
-                        "        _ctx = _eng.create_execution_context()",
-                        "        _bufs = []",
-                        "        for _i in range(_eng.num_io_tensors):",
-                        "            _nm = _eng.get_tensor_name(_i)",
-                        "            if _eng.get_tensor_mode(_nm) == trt.TensorIOMode.INPUT:",
-                        "                _raw = tuple(int(d) for d in _eng.get_tensor_shape(_nm))",
-                        "                if any(d < 0 for d in _raw):",
-                        "                    try:",
-                        "                        _prof = _eng.get_tensor_profile_shape(_nm, 0)[1]",
-                        "                    except Exception:",
-                        "                        _prof = _raw",
-                        "                    _defs = (1, 3, 640, 640)",
-                        "                    _in_shp = tuple(int(_raw[k]) if _raw[k] >= 0 else (int(_prof[k]) if k < len(_prof) and int(_prof[k]) > 0 else (_defs[k] if k < len(_defs) else 1)) for k in range(len(_raw)))",
-                        "                    _ctx.set_input_shape(_nm, _in_shp)",
-                        "        for _i in range(_eng.num_io_tensors):",
-                        "            _nm = _eng.get_tensor_name(_i)",
-                        "            _shp = tuple(max(1, int(d)) for d in _ctx.get_tensor_shape(_nm))",
-                        "            _b = cp.zeros(_shp, dtype=trt.nptype(_eng.get_tensor_dtype(_nm)))",
-                        "            _bufs.append(_b)",
-                        "            _ctx.set_tensor_address(_nm, _b.data.ptr)",
-                        f"        with streams[{stream_key!r}]:",
-                        f"            _ctx.execute_async_v3(streams[{stream_key!r}].ptr)",
-                    ]
-                elif n_cat == "source" or "h2d" in tpl_id:
+                if n_cat == "source" or "h2d" in tpl_id:
                     lines += [
                         f"    with annotate({('Source::' + n_label)!r}):",
                         f"        with streams[{stream_key!r}]:",
                         f"            d_rgb_a.set(host_in, stream=streams[{stream_key!r}])",
                     ]
-                elif "d2h" in tpl_id or "sink-npy" in tpl_id or "sink-rtsp" in tpl_id or "ds-enc" in tpl_id:
+                elif tpl_id in ("lib-ds-json", "lib-ds-meta-merge", "lib-sink-json", "lib-sink-webhook"):
+                    lines += [
+                        f"    with annotate({('Sink::' + n_label)!r}):",
+                        f"        with streams[{stream_key!r}]:",
+                        f"            _meta_out = d_meta_bytes[:256].get(stream=streams[{stream_key!r}])",
+                    ]
+                elif tpl_id in ("lib-ds-enc", "lib-sink-rtsp"):
+                    lines += [
+                        f"    with annotate({('Sink::' + n_label)!r}):",
+                        f"        with streams[{stream_key!r}]:",
+                        "            _g, _b = grid_2d(W, H, 16, 16)",
+                        "            reg.get_builtin('tv_rgb_to_nv12')(_g, _b, (d_rgb_a, d_y, d_uv, W, H))",
+                        f"            _host_y = d_y.get(stream=streams[{stream_key!r}])",
+                        f"            _host_uv = d_uv.get(stream=streams[{stream_key!r}])",
+                    ]
+                elif "d2h" in tpl_id or "sink-npy" in tpl_id:
                     lines += [
                         f"    with annotate({('Sink::' + n_label)!r}):",
                         f"        with streams[{stream_key!r}]:",
                         f"            _host_out = d_rgb_a.get(stream=streams[{stream_key!r}])",
+                    ]
+                elif tpl_id in ("lib-ds-nvinfer", "lib-ds-sgie", "lib-trt-yolo", "lib-trt-ensemble"):
+                    lines += [
+                        f"    if {idx_n} in _trt_runners:",
+                        f"        with annotate({('TRT::' + n_label)!r}):",
+                        f"            with streams[{stream_key!r}]:",
+                        f"                _r_ctx, _r_bufs = _trt_runners[{idx_n}]",
+                        f"                _r_ctx.execute_async_v3(streams[{stream_key!r}].ptr)",
+                        f"    elif {idx_n} in _ort_runners:",
+                        f"        with annotate({('ONNX::' + n_label)!r}):",
+                        f"            _r_sess, _r_in_name, _r_in_np = _ort_runners[{idx_n}]",
+                        "            _r_sess.run(None, {_r_in_name: _r_in_np})",
+                        "    else:",
+                        f"        with annotate({('TRT-Fallback::' + n_label)!r}):",
+                        f"            with streams[{stream_key!r}]:",
+                        "                _g, _b = grid_2d(640, 640, 16, 16)",
+                        "                reg.get_builtin('tv_resize_nchw_pack')(_g, _b, (d_rgb_a, d_nchw[0], W, H, 640, 640))",
+                        "                _emb = cp.maximum(0.0, cp.matmul(d_feat_a, d_feat_w))",
+                        "                reg.get_builtin('tv_softmax_rows')((1,), (64,), (d_logits, d_probs, 1, 16))",
+                    ]
+                    if tpl_id == "lib-trt-ensemble":
+                        lines += [
+                            "                with streams['1']:",
+                            "                    _emb2 = cp.maximum(0.0, cp.matmul(d_feat_a, d_feat_w))",
+                        ]
+                elif tpl_id == "lib-trt-nms":
+                    lines += [
+                        f"    with annotate({('TensorRT::' + n_label)!r}):",
+                        f"        with streams[{stream_key!r}]:",
+                        "            _order = cp.argsort(-d_scores)[:64]",
+                        "            _b1 = d_boxes[:, None, :]",
+                        "            _b2 = d_boxes[None, :, :]",
+                        "            _ix1 = cp.maximum(_b1[:, :, 0], _b2[:, :, 0])",
+                        "            _iy1 = cp.maximum(_b1[:, :, 1], _b2[:, :, 1])",
+                        "            _ix2 = cp.minimum(_b1[:, :, 2], _b2[:, :, 2])",
+                        "            _iy2 = cp.minimum(_b1[:, :, 3], _b2[:, :, 3])",
+                        "            _iou = cp.maximum(0.0, _ix2 - _ix1) * cp.maximum(0.0, _iy2 - _iy1)",
+                    ]
+                elif tpl_id == "lib-trt-post":
+                    lines += [
+                        f"    with annotate({('TensorRT::' + n_label)!r}):",
+                        f"        with streams[{stream_key!r}]:",
+                        "            _top = cp.argsort(-d_scores)[:32]",
+                    ]
+                elif tpl_id == "lib-trt-reid":
+                    lines += [
+                        f"    with annotate({('TensorRT::' + n_label)!r}):",
+                        f"        with streams[{stream_key!r}]:",
+                        "            _proj = cp.matmul(d_feat_a, d_feat_w)",
+                        "            _norms = cp.linalg.norm(_proj, axis=1, keepdims=True) + 1e-6",
+                        "            _reid = _proj / _norms",
+                    ]
+                elif tpl_id == "lib-trt-quant":
+                    lines += [
+                        f"    with annotate({('TensorRT::' + n_label)!r}):",
+                        f"        with streams[{stream_key!r}]:",
+                        "            _scale = cp.max(cp.abs(d_nchw)) / 127.0 + 1e-5",
+                        "            _q = cp.clip(cp.rint(d_nchw / _scale), -127, 127).astype(cp.int8)",
+                    ]
+                elif tpl_id == "lib-trt-depth":
+                    lines += [
+                        f"    with annotate({('TensorRT::' + n_label)!r}):",
+                        f"        with streams[{stream_key!r}]:",
+                        "            _g, _b = grid_2d(320, 180, 16, 16)",
+                        "            reg.get_builtin('tv_depth_colormap')(_g, _b, (d_depth, d_depth_rgb, np.float32(0.5), np.float32(0.1), 320, 180))",
+                    ]
+                elif tpl_id == "lib-ds-mux":
+                    lines += [
+                        f"    with annotate({('DeepStream::' + n_label)!r}):",
+                        f"        with streams[{stream_key!r}]:",
+                        "            _g, _b = grid_2d(640, 640, 16, 16)",
+                        "            for _bi in range(BATCH):",
+                        "                reg.get_builtin('tv_resize_nchw_pack')(_g, _b, (d_rgb_a, d_nchw[_bi], W, H, 640, 640))",
+                    ]
+                elif tpl_id in ("lib-ds-cvt", "lib-cuda-to-nvmm"):
+                    lines += [
+                        f"    with annotate({('DeepStream::' + n_label)!r}):",
+                        f"        with streams[{stream_key!r}]:",
+                        "            _g, _b = grid_2d(W, H, 16, 16)",
+                        "            reg.get_builtin('tv_rgb_to_nv12')(_g, _b, (d_rgb_a, d_y, d_uv, W, H))",
+                        "            reg.get_builtin('tv_nv12_to_rgb')(_g, _b, (d_y, d_uv, d_rgb_b, W, H))",
+                        "            d_rgb_a, d_rgb_b = d_rgb_b, d_rgb_a",
+                    ]
+                elif tpl_id == "lib-ds-track":
+                    lines += [
+                        f"    with annotate({('DeepStream::' + n_label)!r}):",
+                        f"        with streams[{stream_key!r}]:",
+                        "            _b1 = d_boxes[:32, None, :]",
+                        "            _b2 = d_boxes[None, :32, :]",
+                        "            _cost = cp.maximum(0.0, cp.minimum(_b1[:, :, 2], _b2[:, :, 2]) - cp.maximum(_b1[:, :, 0], _b2[:, :, 0]))",
+                    ]
+                elif tpl_id == "lib-ds-analytics":
+                    lines += [
+                        f"    with annotate({('DeepStream::' + n_label)!r}):",
+                        f"        with streams[{stream_key!r}]:",
+                        "            _cx = 0.5 * (d_boxes[:, 0] + d_boxes[:, 2])",
+                        "            _cy = 0.5 * (d_boxes[:, 1] + d_boxes[:, 3])",
+                        "            _in_roi = cp.sum((_cx > 100.0) & (_cx < 540.0) & (_cy > 80.0) & (_cy < 320.0))",
+                    ]
+                elif tpl_id in ("lib-ds-osd", "lib-ds-tiler"):
+                    lines += [
+                        f"    with annotate({('DeepStream::' + n_label)!r}):",
+                        f"        with streams[{stream_key!r}]:",
+                        "            d_rgb_a[40:43, 60:220, 1] = 255",
+                        "            d_rgb_a[180:183, 60:220, 1] = 255",
+                        "            d_rgb_a[40:183, 60:63, 1] = 255",
+                        "            d_rgb_a[40:183, 217:220, 1] = 255",
                     ]
                 elif n_cat == "cuda":
                     lines += [f"    with annotate({('CUDA::' + n_label)!r}):", f"        with streams[{stream_key!r}]:"]
@@ -1741,25 +1946,12 @@ class WorkerRuntime:
                             "            _g, _b = grid_2d(W, H, 16, 16)",
                             "            reg.get_builtin('tv_bilateral_filter')(_g, _b, (d_rgb_a, d_rgb_b, W, H))",
                         ]
-                elif n_cat == "tensorrt":
-                    lines += [f"    with annotate({('TRT-Fallback::' + n_label)!r}):", f"        with streams[{stream_key!r}]:"]
-                    if tpl_id == "lib-trt-depth":
-                        lines += [
-                            "            _g, _b = grid_2d(320, 180, 16, 16)",
-                            "            reg.get_builtin('tv_depth_colormap')(_g, _b, (d_depth, d_depth_rgb, np.float32(0.5), np.float32(0.1), 320, 180))",
-                        ]
-                    else:
-                        lines += [
-                            "            _g, _b = grid_2d(640, 640, 16, 16)",
-                            "            reg.get_builtin('tv_resize_nchw_pack')(_g, _b, (d_rgb_a, d_nchw[0], W, H, 640, 640))",
-                            "            reg.get_builtin('tv_softmax_rows')((1,), (64,), (d_logits, d_probs, 1, 16))",
-                        ]
                 else:
                     lines += [
                         f"    with annotate({('Stage::' + n_label)!r}):",
                         f"        with streams[{stream_key!r}]:",
                         "            _g, _b = grid_2d(W, H, 16, 16)",
-                        "            reg.get_builtin('tv_resize_nchw_pack')(_g, _b, (d_rgb_a, d_nchw[0], W, H, W, H))",
+                        "            reg.get_builtin('tv_bilateral_filter')(_g, _b, (d_rgb_a, d_rgb_b, W, H))",
                     ]
 
             lines += [
