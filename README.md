@@ -21,10 +21,10 @@
 
 ## Screenshots
 
-### Main Workspace — Cascaded PGIE + SGIE + TensorRT ReID Pipeline
-Compose, validate, and execute multi-stage NVIDIA CUDA, TensorRT, and DeepStream DAGs on a Fluent UI Light engineering grid-line canvas (`#F8FAFC` / `#E2E8F0`) with **42 typed nodes**, strict port-type interconnect validation (`NVMM Stream`, `CUDA Memory`, `Tensor NCHW`, `JSON Metadata`), per-node parameter drawers, and an Nsight GPU timeline dock.
+### Main Workspace — Live RTSP + TensorRT Detection + NvOSD Pipeline
+Compose, validate, and execute multi-stage NVIDIA CUDA, TensorRT, and DeepStream DAGs on a Fluent UI Light engineering grid-line canvas (`#F8FAFC` / `#E2E8F0`) with **42 typed nodes**, live per-node GPU debug previews & bounding-box overlays, strict port-type interconnect validation (`NVMM Stream`, `CUDA Memory`, `Tensor NCHW`, `JSON Metadata`), per-node parameter drawers, and a real **Nsight Systems (`nsys`)** GPU timeline dock.
 
-![TensorStreamer Main Canvas — Cascaded PGIE + SGIE + TensorRT ReID](./docs/00_hero_cascaded_pgie_sgie_reid.png)
+![TensorStreamer Main Canvas — Live RTSP TensorRT Detection and NvOSD Overlay](./docs/00_hero_live_rtsp_yolo_nvosd.png)
 
 ### Feature & Pipeline Preset Gallery
 
@@ -48,9 +48,9 @@ Compose, validate, and execute multi-stage NVIDIA CUDA, TensorRT, and DeepStream
       <strong>03 · CUDA Color Convert &amp; Bilateral Filter</strong>
     </td>
     <td width="50%" align="center">
-      <img src="./docs/04_preset_tensorrt_fp16_nms.png" alt="04 TensorRT FP16 Object Detection and NMS" width="100%" />
+      <img src="./docs/04_preset_tensorrt_fp16_nms.png" alt="04 TensorRT FP16 Object Detection and NMS with Node Inspector" width="100%" />
       <br />
-      <strong>04 · TensorRT FP16 Object Detection + NMS</strong>
+      <strong>04 · TensorRT FP16 Object Detection + NMS (Node Inspector)</strong>
     </td>
   </tr>
   <tr>
@@ -79,19 +79,24 @@ Compose, validate, and execute multi-stage NVIDIA CUDA, TensorRT, and DeepStream
   </tr>
   <tr>
     <td width="50%" align="center">
+      <img src="./docs/00_hero_cascaded_pgie_sgie_reid.png" alt="09 Cascaded PGIE + SGIE + TensorRT ReID Pipeline" width="100%" />
+      <br />
+      <strong>09 · Cascaded PGIE + SGIE + TensorRT ReID</strong>
+    </td>
+    <td width="50%" align="center">
       <img src="./docs/09_preset_autonomous_perception_ensemble.png" alt="10 Autonomous Perception Multi-Stream Ensemble" width="100%" />
       <br />
       <strong>10 · Autonomous Perception Multi-Stream Ensemble</strong>
     </td>
+  </tr>
+  <tr>
     <td width="50%" align="center">
       <img src="./docs/10_model_inspector_netron_trt.png" alt="Netron-Style ONNX and PyTorch Model Inspector and TensorRT Converter" width="100%" />
       <br />
       <strong>Netron-Style Model Inspector &amp; TensorRT Converter</strong>
     </td>
-  </tr>
-  <tr>
-    <td colspan="2" align="center">
-      <img src="./docs/11_resource_monitor_nsight_telemetry.png" alt="Resource Monitoring Nsight Timeline and Host Capability Matrix" width="60%" />
+    <td width="50%" align="center">
+      <img src="./docs/11_resource_monitor_nsight_telemetry.png" alt="Resource Monitoring Nsight Timeline and Host Capability Matrix" width="100%" />
       <br />
       <strong>Resource Monitoring, Nsight Systems Timeline &amp; Host Runtime Capabilities</strong>
     </td>
@@ -120,7 +125,8 @@ Compose, validate, and execute multi-stage NVIDIA CUDA, TensorRT, and DeepStream
 tensorstreamer/
 ├── deploy/
 │   └── TensorStreamer_Colab_Runner.ipynb   # Google Colab GPU setup & tunnel runner
-├── docs/                                 # README screenshots & gallery assets (12 PNGs)
+├── docs/                                 # README screenshots & gallery assets (13 PNGs)
+│   ├── 00_hero_live_rtsp_yolo_nvosd.png
 │   ├── 00_hero_cascaded_pgie_sgie_reid.png
 │   ├── 01_preset_video_transcode_nvosd.png
 │   ├── ...

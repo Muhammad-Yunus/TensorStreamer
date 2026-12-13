@@ -507,14 +507,46 @@ class TopologicalPipelineRunner:
                                 engine = runtime.deserialize_cuda_engine(ef.read())
                             if engine is not None:
                                 ctx = engine.create_execution_context()
-                                bindings: List[Tuple[str, Tuple[int, ...], Any, cp.ndarray]] = []
+                                req_batch = max(1, int(params.get("batchSize") or 1))
+                                # Pass 1: resolve dynamic input shapes before querying output tensor shapes
                                 for idx in range(engine.num_io_tensors):
                                     tname = engine.get_tensor_name(idx)
-                                    shp = tuple(max(1, d) for d in engine.get_tensor_shape(tname))
+                                    if engine.get_tensor_mode(tname) == trt.TensorIOMode.INPUT:
+                                        raw_shp = tuple(int(d) for d in engine.get_tensor_shape(tname))
+                                        if any(d < 0 for d in raw_shp):
+                                            try:
+                                                min_s, opt_s, max_s = engine.get_tensor_profile_shape(tname, 0)
+                                            except Exception:
+                                                min_s, opt_s, max_s = raw_shp, raw_shp, raw_shp
+                                            defs = (1, 3, 640, 640)
+                                            resolved: List[int] = []
+                                            for k, d in enumerate(raw_shp):
+                                                if d >= 0:
+                                                    resolved.append(d)
+                                                elif k == 0 and len(min_s) > 0 and len(max_s) > 0 and int(min_s[0]) > 0 and int(max_s[0]) >= int(min_s[0]):
+                                                    resolved.append(max(int(min_s[0]), min(int(max_s[0]), req_batch)))
+                                                elif k < len(opt_s) and int(opt_s[k]) > 0:
+                                                    resolved.append(int(opt_s[k]))
+                                                elif k < len(defs):
+                                                    resolved.append(defs[k])
+                                                else:
+                                                    resolved.append(1)
+                                            ctx.set_input_shape(tname, tuple(resolved))
+
+                                in_bindings: List[Tuple[str, Tuple[int, ...], Any, cp.ndarray]] = []
+                                out_bindings: List[Tuple[str, Tuple[int, ...], Any, cp.ndarray]] = []
+                                for idx in range(engine.num_io_tensors):
+                                    tname = engine.get_tensor_name(idx)
+                                    shp = tuple(max(1, int(d)) for d in ctx.get_tensor_shape(tname))
                                     np_dt = trt.nptype(engine.get_tensor_dtype(tname))
                                     buf = cp.zeros(shp, dtype=np_dt)
                                     ctx.set_tensor_address(tname, buf.data.ptr)
-                                    bindings.append((tname, shp, np_dt, buf))
+                                    entry = (tname, shp, np_dt, buf)
+                                    if engine.get_tensor_mode(tname) == trt.TensorIOMode.INPUT:
+                                        in_bindings.append(entry)
+                                    else:
+                                        out_bindings.append(entry)
+                                bindings = in_bindings + out_bindings
                                 self.trt_engines[nid] = (ctx, bindings)
                                 self.log("INFO", "TensorRT", f"Loaded .engine '{resolved_model.name}' for node '{ndata.get('label')}'")
                         except Exception as exc:
@@ -602,8 +634,14 @@ class TopologicalPipelineRunner:
                     continue
                 cls_id = int(row[5])
                 label = COCO_CLASSES[cls_id] if 0 <= cls_id < len(COCO_CLASSES) else f"cls_{cls_id}"
+                x1, y1, x2, y2 = float(row[0]), float(row[1]), float(row[2]), float(row[3])
+                if max(abs(x1), abs(y1), abs(x2), abs(y2)) <= 1.5:
+                    x1, y1, x2, y2 = x1 * img_w, y1 * img_h, x2 * img_w, y2 * img_h
+                elif img_w != 640 or img_h != 640:
+                    sx, sy = img_w / 640.0, img_h / 640.0
+                    x1, y1, x2, y2 = x1 * sx, y1 * sy, x2 * sx, y2 * sy
                 dets.append({
-                    "bbox": [int(row[0]), int(row[1]), int(row[2]), int(row[3])],
+                    "bbox": [max(0, int(x1)), max(0, int(y1)), min(img_w - 1, int(x2)), min(img_h - 1, int(y2))],
                     "score": round(score, 3),
                     "classId": cls_id,
                     "label": label,
@@ -643,6 +681,8 @@ class TopologicalPipelineRunner:
         tensor_in: cp.ndarray,
         stream: cp.cuda.Stream,
         conf_thresh: float,
+        img_w: int = 640,
+        img_h: int = 640,
     ) -> Tuple[cp.ndarray, Dict[str, Any]]:
         if nid in self.trt_engines:
             ctx, bindings = self.trt_engines[nid]
@@ -662,7 +702,7 @@ class TopologicalPipelineRunner:
             ctx.execute_async_v3(stream.ptr)
             out_buf = bindings[-1][3] if len(bindings) > 1 else in_buf
             out_np = out_buf.get(stream=stream)
-            dets = self._decode_yolo_output(out_np, 640, 640, conf_thresh)
+            dets = self._decode_yolo_output(out_np, img_w, img_h, conf_thresh)
             return (out_buf, {"engineLoaded": True, "backend": "tensorrt", "outputShape": list(out_buf.shape), "detections": dets})
 
         if nid in self.ort_sessions:
@@ -671,7 +711,7 @@ class TopologicalPipelineRunner:
             in_np = tensor_in.astype(cp.float32).get(stream=stream)
             outs = sess.run(None, {in_meta.name: in_np})
             out_cp = cp.asarray(outs[0])
-            dets = self._decode_yolo_output(outs[0], 640, 640, conf_thresh)
+            dets = self._decode_yolo_output(outs[0], img_w, img_h, conf_thresh)
             return (out_cp, {"engineLoaded": True, "backend": "onnxruntime", "outputShape": list(out_cp.shape), "detections": dets})
 
         # Honest GPU fallback when no compiled .engine / .onnx file exists on disk
@@ -888,7 +928,7 @@ class TopologicalPipelineRunner:
                         fn_pack = self.kernels.get_builtin("tv_resize_nchw_pack")
                         g, b = grid_2d(640, 640, 16, 16)
                         fn_pack(g, b, (frame_gpu, packed, w_f, h_f, 640, 640))
-                        _, inf_meta = self._run_trt_or_onnx(nid, packed[None, ...], stream, conf)
+                        _, inf_meta = self._run_trt_or_onnx(nid, packed[None, ...], stream, conf, img_w=w_f, img_h=h_f)
                         dets = inf_meta.get("detections", [])
                         detector_mode = str(inf_meta.get("backend"))
                     else:

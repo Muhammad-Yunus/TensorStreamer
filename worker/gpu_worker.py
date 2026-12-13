@@ -1000,7 +1000,12 @@ class WorkerRuntime:
 
             logger = trt.Logger(trt.Logger.INFO)
             builder = trt.Builder(logger)
-            network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
+            flags = (
+                1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
+                if hasattr(trt.NetworkDefinitionCreationFlag, "EXPLICIT_BATCH")
+                else 0
+            )
+            network = builder.create_network(flags)
             parser = trt.OnnxParser(network, logger)
             emit(
                 "BUILD_TRT_PROGRESS",
@@ -1012,29 +1017,59 @@ class WorkerRuntime:
                     "engineName": Path(engine_path).name,
                 },
             )
-            with open(onnx_path, "rb") as f:
-                if not parser.parse(f.read()):
-                    errs = [str(parser.get_error(i)) for i in range(parser.num_errors)]
-                    raise RuntimeError("; ".join(errs) or "ONNX parse failed")
+            if hasattr(parser, "parse_from_file"):
+                ok = parser.parse_from_file(str(onnx_path))
+            else:
+                with open(onnx_path, "rb") as f:
+                    ok = parser.parse(f.read())
+            if not ok:
+                errs = [str(parser.get_error(i)) for i in range(parser.num_errors)]
+                raise RuntimeError("; ".join(errs) or "ONNX parse failed")
             config = builder.create_builder_config()
-            config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_mb << 20)
+            if hasattr(config, "set_memory_pool_limit") and hasattr(trt, "MemoryPoolType"):
+                config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_mb << 20)
+            elif hasattr(config, "max_workspace_size"):
+                config.max_workspace_size = workspace_mb << 20
             if precision == "FP16" and builder.platform_has_fast_fp16:
                 config.set_flag(trt.BuilderFlag.FP16)
             elif precision == "INT8" and builder.platform_has_fast_int8:
                 config.set_flag(trt.BuilderFlag.INT8)
                 emit_log("WARN", "TensorRT", "INT8 enabled without external calibration cache; TensorRT will require explicit QDQ nodes or calibration scales.")
 
-            # Add Optimization Profile if network has dynamic dimensions
-            if network.num_inputs > 0:
-                inp0 = network.get_input(0)
-                if any(d < 0 for d in inp0.shape):
-                    profile = builder.create_optimization_profile()
-                    parsed_tuples = [tuple(int(v) for v in s.split("x")) for s in shape_specs] or [(1, 3, 640, 640)]
-                    min_t = parsed_tuples[0]
-                    opt_t = parsed_tuples[len(parsed_tuples) // 2]
-                    max_t = parsed_tuples[-1]
-                    profile.set_shape(inp0.name, min_t, opt_t, max_t)
-                    config.add_optimization_profile(profile)
+            def _resolve_opt_shape(raw_shp: tuple, cand: tuple) -> tuple:
+                if len(cand) == len(raw_shp):
+                    return tuple(cand[k] if raw_shp[k] < 0 else raw_shp[k] for k in range(len(raw_shp)))
+                defaults = (1, 3, 640, 640)
+                resolved = []
+                for k, d in enumerate(raw_shp):
+                    if d >= 0:
+                        resolved.append(d)
+                    elif k == 0 and len(cand) >= 1:
+                        resolved.append(cand[0])
+                    elif k < len(defaults):
+                        resolved.append(defaults[k])
+                    else:
+                        resolved.append(1)
+                return tuple(resolved)
+
+            # Add Optimization Profile if any network input has dynamic dimensions
+            if any(any(d < 0 for d in network.get_input(i).shape) for i in range(network.num_inputs)):
+                profile = builder.create_optimization_profile()
+                parsed_tuples = [tuple(int(v) for v in s.split("x")) for s in shape_specs] or [(1, 3, 640, 640)]
+                raw_min = parsed_tuples[0]
+                raw_opt = parsed_tuples[len(parsed_tuples) // 2]
+                raw_max = parsed_tuples[-1]
+                for i in range(network.num_inputs):
+                    inp = network.get_input(i)
+                    raw_shp = tuple(int(d) for d in inp.shape)
+                    if any(d < 0 for d in raw_shp):
+                        min_t = _resolve_opt_shape(raw_shp, raw_min)
+                        opt_t = _resolve_opt_shape(raw_shp, raw_opt)
+                        max_t = _resolve_opt_shape(raw_shp, raw_max)
+                        opt_t = tuple(max(a, b) for a, b in zip(min_t, opt_t))
+                        max_t = tuple(max(a, b) for a, b in zip(opt_t, max_t))
+                        profile.set_shape(inp.name, min_t, opt_t, max_t)
+                config.add_optimization_profile(profile)
 
             emit(
                 "BUILD_TRT_PROGRESS",
@@ -1048,7 +1083,8 @@ class WorkerRuntime:
             )
             serialized = builder.build_serialized_network(network, config)
             if serialized is None:
-                raise RuntimeError("TensorRT build_serialized_network returned None")
+                hint = " (INT8 requires QDQ ONNX or calibration scales — try FP16)" if precision == "INT8" else ""
+                raise RuntimeError(f"TensorRT build_serialized_network returned None{hint}")
             with open(engine_path, "wb") as f:
                 f.write(serialized)
             emit_log("INFO", "TensorRT", f"Built TensorRT engine via Python API: {Path(engine_path).name}")
@@ -1603,7 +1639,19 @@ class WorkerRuntime:
                         "        _bufs = []",
                         "        for _i in range(_eng.num_io_tensors):",
                         "            _nm = _eng.get_tensor_name(_i)",
-                        "            _shp = tuple(max(1, d) for d in _eng.get_tensor_shape(_nm))",
+                        "            if _eng.get_tensor_mode(_nm) == trt.TensorIOMode.INPUT:",
+                        "                _raw = tuple(int(d) for d in _eng.get_tensor_shape(_nm))",
+                        "                if any(d < 0 for d in _raw):",
+                        "                    try:",
+                        "                        _prof = _eng.get_tensor_profile_shape(_nm, 0)[1]",
+                        "                    except Exception:",
+                        "                        _prof = _raw",
+                        "                    _defs = (1, 3, 640, 640)",
+                        "                    _in_shp = tuple(int(_raw[k]) if _raw[k] >= 0 else (int(_prof[k]) if k < len(_prof) and int(_prof[k]) > 0 else (_defs[k] if k < len(_defs) else 1)) for k in range(len(_raw)))",
+                        "                    _ctx.set_input_shape(_nm, _in_shp)",
+                        "        for _i in range(_eng.num_io_tensors):",
+                        "            _nm = _eng.get_tensor_name(_i)",
+                        "            _shp = tuple(max(1, int(d)) for d in _ctx.get_tensor_shape(_nm))",
                         "            _b = cp.zeros(_shp, dtype=trt.nptype(_eng.get_tensor_dtype(_nm)))",
                         "            _bufs.append(_b)",
                         "            _ctx.set_tensor_address(_nm, _b.data.ptr)",
