@@ -1,0 +1,114 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+:root {
+  color-scheme: light;
+  /* Surfaces & Elevation */
+  --bg-canvas: #f3f4f6;
+  --bg-shell: #ffffff;
+  --bg-subsurface: #f8fafc;
+  --bg-elevated: #edf2f7;
+
+  /* Borders & Dividers */
+  --border-subtle: #e2e8f0;
+  --border-default: #cbd5e1;
+  --border-active: #94a3b8;
+
+  /* Brand & Accents (Azure / Fluent) */
+  --accent-primary: #0078d4;
+  --accent-hover: #106ebe;
+  --accent-tint: #ebf5ff;
+
+  /* Typography */
+  --text-primary: #0f1115;
+  --text-secondary: #5c6a79;
+  --text-muted: #8b949e;
+
+  /* Semantic Status */
+  --status-success: #107c41;
+  --status-success-bg: #e6f4ea;
+  --status-warning: #d83b01;
+  --status-warning-bg: #fff4ce;
+  --status-error: #a80000;
+  --status-error-bg: #fde7e9;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Plus Jakarta Sans", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .font-mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.tv-line-grid {
+  background-color: #f8fafc;
+  background-image:
+    linear-gradient(to right, #e2e8f0 1px, transparent 1px),
+    linear-gradient(to bottom, #e2e8f0 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+.tv-dot-grid {
+  background-color: #f8fafc;
+  background-image: radial-gradient(#cbd5e1 1.15px, transparent 1.15px);
+  background-size: 20px 20px;
+}
+
+/* Flat matte light scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #f8fafc;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* React Flow overrides for clean Fluent Light matte IDE look */
+.react-flow {
+  --xy-background-color: transparent !important;
+  --xy-background-color-default: transparent !important;
+  background-color: transparent !important;
+}
+.react-flow__attribution {
+  display: none !important;
+}
+.react-flow__controls {
+  background: #ffffff !important;
+  border: 1px solid #cbd5e1 !important;
+  border-radius: 6px !important;
+  box-shadow: none !important;
+}
+.react-flow__controls-button {
+  background: #ffffff !important;
+  border-bottom: 1px solid #e2e8f0 !important;
+  color: #5c6a79 !important;
+  fill: #5c6a79 !important;
+}
+.react-flow__controls-button:hover {
+  background: #edf2f7 !important;
+  color: #0f1115 !important;
+  fill: #0f1115 !important;
+}
+.react-flow__edge-path {
+  stroke-linecap: round;
+}

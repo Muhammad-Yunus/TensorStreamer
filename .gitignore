@@ -1,0 +1,15 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+public/assets/aistudio/
+data/models/*.onnx
+data/models/*.pt
+data/models/*.pth
+data/models/*.engine
+data/profiles/*.nsys-rep
+data/profiles/*.sqlite

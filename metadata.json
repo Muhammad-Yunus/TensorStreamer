@@ -1,0 +1,6 @@
+{
+  "name": "TensorStreamer",
+  "description": "High-performance node-based visual IDE for CUDA, TensorRT, and NVIDIA DeepStream experimentation, model inspection, and Nsight-style GPU profiling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

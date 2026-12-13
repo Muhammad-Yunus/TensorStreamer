@@ -1,0 +1,515 @@
+import React, { useMemo, useState } from 'react';
+import { Search } from 'lucide-react';
+import type {
+  ProfilingRunItem,
+  SystemLogEntry,
+  SystemStatusInfo,
+  TelemetrySnapshot,
+  WorkerInfo,
+} from '../types/studio';
+
+interface TelemetryMonitorViewProps {
+  telemetry: TelemetrySnapshot | null;
+  worker: WorkerInfo | null;
+  systemStatus: SystemStatusInfo | null;
+  logs: SystemLogEntry[];
+  profilingRuns: ProfilingRunItem[];
+}
+
+function getNsightLaneColor(lane: string, label = ''): string {
+  const key = `${lane} ${label}`.toLowerCase();
+  if (key.includes('h2d') || key.includes('d2h') || key.includes('memcpy') || key.includes('pcie')) {
+    return '#0284C7';
+  }
+  if (key.includes('stream 1') || key.includes('stream_1') || key.includes('trt') || key.includes('infer')) {
+    return '#0078D4';
+  }
+  if (
+    key.includes('stream 2') ||
+    key.includes('stream_2') ||
+    key.includes('deepstream') ||
+    key.includes('tracker') ||
+    key.includes('osd') ||
+    key.includes('mux')
+  ) {
+    return '#D97706';
+  }
+  return '#0D9488';
+}
+
+function RealSparkline({
+  data,
+  stroke = '#107C41',
+  fill = '#107C41',
+  fillOpacity = 0.12,
+}: {
+  data: number[];
+  stroke?: string;
+  fill?: string;
+  fillOpacity?: number;
+}) {
+  if (data.length < 2) {
+    return (
+      <div className="w-20 h-7 flex items-center justify-end text-[10px] font-mono text-[#8B949E]">
+        —
+      </div>
+    );
+  }
+  const min = Math.min(...data) * 0.92;
+  const max = Math.max(...data) * 1.05 || 100;
+  const range = Math.max(1, max - min);
+  const w = 100;
+  const h = 30;
+  const pts = data.map((v, i) => {
+    const x = (i / (data.length - 1)) * w;
+    const y = h - ((v - min) / range) * (h - 4) - 2;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const linePath = `M${pts.join(' L')}`;
+  const areaPath = `${linePath} L${w},${h} L0,${h} Z`;
+
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} className="w-20 h-7 shrink-0" preserveAspectRatio="none">
+      <path d={areaPath} fill={fill} fillOpacity={fillOpacity} />
+      <path d={linePath} fill="none" stroke={stroke} strokeWidth="1.6" />
+    </svg>
+  );
+}
+
+export const TelemetryMonitorView: React.FC<TelemetryMonitorViewProps> = ({
+  telemetry,
+  worker,
+  systemStatus,
+  logs,
+  profilingRuns,
+}) => {
+  const [sourceFilter, setSourceFilter] = useState<string>('All Logs');
+  const [activeLevels, setActiveLevels] = useState<Record<string, boolean>>({
+    INFO: true,
+    WARN: true,
+    ERROR: true,
+    DEBUG: true,
+  });
+  const [logSearch, setLogSearch] = useState('');
+  const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
+
+  const t = telemetry;
+  const hasGpu = Boolean(t?.hasGpu);
+
+  const filteredLogs = useMemo(() => {
+    return logs.filter((l) => {
+      if (sourceFilter !== 'All Logs' && l.source !== sourceFilter) return false;
+      if (!activeLevels[l.level]) return false;
+      if (logSearch.trim()) {
+        const q = logSearch.toLowerCase();
+        return (
+          l.message.toLowerCase().includes(q) ||
+          l.source.toLowerCase().includes(q) ||
+          l.level.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [logs, sourceFilter, activeLevels, logSearch]);
+
+  const toggleLevel = (lvl: string) => {
+    setActiveLevels((prev) => ({ ...prev, [lvl]: !prev[lvl] }));
+  };
+
+  const vramPct =
+    t?.vramUsedGb !== null && t?.vramTotalGb
+      ? Math.min(100, Math.round((t.vramUsedGb / t.vramTotalGb) * 100))
+      : 0;
+
+  const sources = [
+    'All Logs',
+    'Express BE',
+    'Python Worker',
+    'TensorRT',
+    'DeepStream',
+    'Nsight nsys',
+    'CUDA',
+  ];
+
+  const selectedRun = useMemo(() => {
+    if (selectedRunId !== null) {
+      return profilingRuns.find((r) => r.id === selectedRunId) || null;
+    }
+    return profilingRuns[0] || null;
+  }, [profilingRuns, selectedRunId]);
+
+  const activeTimelineEvents = useMemo(() => {
+    if (t?.streamEvents && t.streamEvents.length > 0 && selectedRunId === null) {
+      return t.streamEvents;
+    }
+    return selectedRun?.timeline ?? t?.streamEvents ?? [];
+  }, [t?.streamEvents, selectedRun, selectedRunId]);
+
+  const lanes = useMemo(() => {
+    return Array.from(new Set(activeTimelineEvents.map((e) => e.lane)));
+  }, [activeTimelineEvents]);
+
+  return (
+    <div className="h-full overflow-y-auto px-7 py-5 bg-[#F3F4F6] space-y-4">
+      <div>
+        <h1 className="text-[22px] font-semibold tracking-tight text-[#0F1115]">
+          Resource Monitoring &amp; System Logs
+        </h1>
+        <p className="text-[13px] text-[#5C6A79] mt-0.5">
+          {hasGpu
+            ? `Live NVML & Nsight hardware telemetry from ${worker?.gpuModel} (PID ${worker?.pid ?? '—'})`
+            : `Internal Python worker active (PID ${worker?.pid ?? '—'}) — No NVIDIA GPU hardware detected on this host`}
+        </p>
+      </div>
+
+      {/* Top Row: 5 KPI Cards (Real values or N/A) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
+        <div className="bg-[#FFFFFF] border border-[#CBD5E1] rounded-lg p-3.5 flex flex-col justify-between">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="text-[10.5px] font-medium tracking-wider text-[#5C6A79]">
+                GPU UTILIZATION
+              </div>
+              <div className="text-[20px] font-semibold font-mono tabular-nums text-[#0F1115] mt-1">
+                {t?.gpuUtilization !== null && t?.gpuUtilization !== undefined
+                  ? `${t.gpuUtilization.toFixed(1)}%`
+                  : 'N/A'}
+              </div>
+            </div>
+            <RealSparkline data={t?.gpuUtilHistory ?? []} stroke="#107C41" fill="#107C41" />
+          </div>
+          <div className="text-[11px] font-mono tabular-nums text-[#5C6A79] mt-2">
+            {hasGpu
+              ? `Peak ${t?.peakGpuUtil !== null && t?.peakGpuUtil !== undefined ? `${t.peakGpuUtil}%` : '—'}`
+              : 'NVML / nvidia-smi unavailable'}
+          </div>
+        </div>
+
+        <div className="bg-[#FFFFFF] border border-[#CBD5E1] rounded-lg p-3.5 flex flex-col justify-between">
+          <div>
+            <div className="text-[10.5px] font-medium tracking-wider text-[#5C6A79]">
+              VRAM USAGE
+            </div>
+            <div className="text-[20px] font-semibold font-mono tabular-nums text-[#0F1115] mt-1">
+              {t?.vramUsedGb !== null && t?.vramTotalGb !== null && t
+                ? `${t.vramUsedGb.toFixed(1)} / ${t.vramTotalGb.toFixed(1)} GB`
+                : 'N/A'}
+            </div>
+          </div>
+          <div className="mt-2">
+            <div className="h-1.5 bg-[#EDF2F7] rounded-full overflow-hidden mb-1.5">
+              <div className="h-full bg-[#0078D4]" style={{ width: `${vramPct}%` }} />
+            </div>
+            <div className="text-[11px] font-mono tabular-nums text-[#5C6A79]">
+              {hasGpu ? `${vramPct}% allocated` : 'No device memory'}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-[#FFFFFF] border border-[#CBD5E1] rounded-lg p-3.5 flex flex-col justify-between">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="text-[10.5px] font-medium tracking-wider text-[#5C6A79]">
+                PIPELINE THROUGHPUT
+              </div>
+              <div className="text-[20px] font-semibold font-mono tabular-nums text-[#0F1115] mt-1">
+                {t?.fps !== null && t?.fps !== undefined ? `${t.fps.toFixed(1)} FPS` : 'Idle'}
+              </div>
+            </div>
+            <RealSparkline data={t?.warpHistory ?? []} stroke="#107C41" fill="#107C41" />
+          </div>
+          <div className="text-[11px] font-mono tabular-nums text-[#5C6A79] mt-2">
+            Latency:{' '}
+            {t?.latencyMs !== null && t?.latencyMs !== undefined ? `${t.latencyMs} ms` : '—'}
+          </div>
+        </div>
+
+        <div className="bg-[#FFFFFF] border border-[#CBD5E1] rounded-lg p-3.5 flex flex-col justify-between">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="text-[10.5px] font-medium tracking-wider text-[#5C6A79]">
+                GPU TEMP &amp; POWER
+              </div>
+              <div className="text-[20px] font-semibold font-mono tabular-nums text-[#0F1115] mt-1">
+                {t?.gpuTempC !== null && t?.gpuTempC !== undefined ? `${t.gpuTempC}°C` : 'N/A'}
+              </div>
+            </div>
+            <RealSparkline data={t?.tempHistory ?? []} stroke="#D83B01" fill="#D83B01" />
+          </div>
+          <div className="text-[11px] font-mono tabular-nums text-[#5C6A79] mt-2">
+            Power:{' '}
+            {t?.gpuPowerW !== null && t?.gpuPowerW !== undefined ? `${t.gpuPowerW} W` : 'N/A'}
+          </div>
+        </div>
+
+        <div className="bg-[#FFFFFF] border border-[#CBD5E1] rounded-lg p-3.5 flex flex-col justify-between">
+          <div>
+            <div className="text-[10.5px] font-medium tracking-wider text-[#5C6A79]">
+              PCIE BANDWIDTH
+            </div>
+            <div className="text-[13px] font-semibold font-mono tabular-nums text-[#0F1115] mt-1.5">
+              {t?.pcieH2dGbs !== null && t?.pcieD2hGbs !== null && t
+                ? `H2D: ${t.pcieH2dGbs} · D2H: ${t.pcieD2hGbs} GB/s`
+                : 'N/A'}
+            </div>
+          </div>
+          <div className="mt-1.5 flex items-center gap-2">
+            <RealSparkline data={t?.pcieH2dHistory ?? []} stroke="#0284C7" fill="#0284C7" />
+            <RealSparkline data={t?.pcieD2hHistory ?? []} stroke="#0D9488" fill="#0D9488" />
+          </div>
+        </div>
+      </div>
+
+      {/* Middle Row: Real Nsight Timeline + Real Capability Matrix */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5">
+        <div className="lg:col-span-8 bg-[#FFFFFF] border border-[#CBD5E1] rounded-lg p-4">
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <div className="text-[11.5px] font-semibold tracking-wider text-[#0F1115]">
+              NSIGHT CUDA STREAM CONCURRENCY TIMELINE
+            </div>
+            {selectedRun && (
+              <div className="text-[11px] font-mono tabular-nums text-[#5C6A79]">
+                Run #{selectedRun.id} · {selectedRun.durationMs.toFixed(1)} ms ·{' '}
+                {selectedRun.fps.toFixed(1)} FPS
+              </div>
+            )}
+          </div>
+
+          {lanes.length === 0 ? (
+            <div className="h-[190px] bg-[#F8FAFC] border border-[#E2E8F0] rounded flex items-center justify-center text-[12px] font-mono text-[#5C6A79] px-4 text-center">
+              No Nsight Systems (nsys) trace events recorded yet. Run Profile (Nsight) from the Node
+              Editor on a GPU host to capture real kernel &amp; memcpy lanes.
+            </div>
+          ) : (
+            <div className="space-y-2 text-[11.5px]">
+              {lanes.map((lane) => {
+                const laneEvents = activeTimelineEvents.filter((e) => e.lane === lane);
+                return (
+                  <div key={lane} className="grid grid-cols-12 items-center">
+                    <div className="col-span-4 text-[#0F1115] truncate pr-3 font-mono">{lane}</div>
+                    <div className="col-span-8 h-6 bg-[#F8FAFC] border border-[#E2E8F0] rounded relative overflow-hidden">
+                      {laneEvents.map((ev) => {
+                        const laneColor = getNsightLaneColor(ev.lane, ev.label);
+                        return (
+                          <div
+                            key={ev.id}
+                            style={{
+                              left: `${Math.min(92, ev.startMs * 4)}%`,
+                              width: `${Math.max(4, Math.min(100, ev.durationMs * 4))}%`,
+                              backgroundColor: laneColor,
+                            }}
+                            title={`${ev.label}: ${ev.durationMs}ms`}
+                            className="absolute top-1 bottom-1 rounded px-1.5 text-[10px] font-mono tabular-nums text-white flex items-center truncate"
+                          >
+                            {ev.label}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Real Runtime Capability Matrix */}
+        <div className="lg:col-span-4 bg-[#FFFFFF] border border-[#CBD5E1] rounded-lg p-4">
+          <div className="text-[11.5px] font-semibold tracking-wider text-[#0F1115] mb-3">
+            HOST RUNTIME &amp; DATABASE CAPABILITIES
+          </div>
+          <div className="space-y-1.5 font-mono text-[11px]">
+            <div className="flex items-center justify-between py-1 border-b border-[#E2E8F0]">
+              <span className="text-[#5C6A79]">Database</span>
+              <span className={systemStatus?.databaseConnected ? 'text-[#107C41]' : 'text-[#D83B01]'}>
+                {systemStatus?.databaseConnected ? 'PostgreSQL Connected' : 'Memory Fallback'}
+              </span>
+            </div>
+            {(
+              [
+                ['NVIDIA GPU', worker?.capabilities.hasGpu],
+                ['NVML', worker?.capabilities.nvml],
+                ['CUDA / nvcc', worker?.capabilities.cuda],
+                ['NVRTC JIT', worker?.capabilities.nvrtc],
+                ['TensorRT SDK', worker?.capabilities.tensorrt],
+                ['trtexec CLI', worker?.capabilities.trtexec],
+                ['PyTorch (.pt)', worker?.capabilities.torch],
+                ['DeepStream', worker?.capabilities.deepstream],
+                ['Nsight nsys', worker?.capabilities.nsight],
+              ] as const
+            ).map(([label, ok]) => (
+              <div
+                key={label}
+                className="flex items-center justify-between py-1 border-b border-[#E2E8F0] last:border-0"
+              >
+                <span className="text-[#5C6A79]">{label}</span>
+                <span className={ok ? 'text-[#107C41]' : 'text-[#A80000]'}>
+                  {ok ? 'Available' : 'Unavailable'}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Real Saved Nsight Profiling Runs History */}
+      <div className="bg-[#FFFFFF] border border-[#CBD5E1] rounded-lg p-4">
+        <div className="flex items-center justify-between mb-3">
+          <div className="text-[11.5px] font-semibold tracking-wider text-[#0F1115]">
+            NSIGHT SYSTEMS PROFILING RUNS ({profilingRuns.length})
+          </div>
+          <div className="text-[11px] font-mono text-[#5C6A79]">
+            Measured via nsys profile + nsys stats
+          </div>
+        </div>
+
+        {profilingRuns.length === 0 ? (
+          <div className="py-6 text-center text-[12px] font-mono text-[#5C6A79] bg-[#F8FAFC] border border-[#E2E8F0] rounded">
+            No saved Nsight profiling captures yet.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left font-mono text-[11.5px]">
+              <thead>
+                <tr className="border-b border-[#E2E8F0] text-[#5C6A79] text-[10.5px]">
+                  <th className="py-2 pr-4">RUN ID</th>
+                  <th className="py-2 pr-4">WORKSPACE</th>
+                  <th className="py-2 pr-4">DURATION</th>
+                  <th className="py-2 pr-4">MEASURED FPS</th>
+                  <th className="py-2 pr-4">KERNEL EVENTS</th>
+                  <th className="py-2 pr-4">NSYS REPORT</th>
+                  <th className="py-2 text-right">CAPTURED AT</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0]">
+                {profilingRuns.map((run) => {
+                  const active = selectedRun?.id === run.id;
+                  return (
+                    <tr
+                      key={run.id}
+                      onClick={() => setSelectedRunId(run.id)}
+                      className={`cursor-pointer transition-colors ${
+                        active ? 'bg-[#EBF5FF]' : 'hover:bg-[#F8FAFC]'
+                      }`}
+                    >
+                      <td className="py-2 pr-4 text-[#0F1115] tabular-nums">#{run.id}</td>
+                      <td className="py-2 pr-4 text-[#5C6A79]">{run.workspaceId}</td>
+                      <td className="py-2 pr-4 text-[#0F1115] tabular-nums">
+                        {run.durationMs.toFixed(2)} ms
+                      </td>
+                      <td className="py-2 pr-4 text-[#107C41] font-medium tabular-nums">
+                        {run.fps.toFixed(1)} FPS
+                      </td>
+                      <td className="py-2 pr-4 text-[#0F1115] tabular-nums">
+                        {run.timeline.length}
+                      </td>
+                      <td className="py-2 pr-4 text-[#5C6A79] truncate max-w-[220px]">
+                        {run.nsysReportPath || 'N/A'}
+                      </td>
+                      <td className="py-2 text-right text-[#5C6A79] tabular-nums">
+                        {new Date(run.createdAt).toLocaleString()}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* System & Worker Logs */}
+      <div className="bg-[#FFFFFF] border border-[#CBD5E1] rounded-lg p-4">
+        <div className="text-[11.5px] font-semibold tracking-wider text-[#0F1115] mb-3">
+          SYSTEM &amp; WORKER LOGS
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#E2E8F0]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {sources.map((src) => {
+              const active = sourceFilter === src;
+              const label = src === 'All Logs' ? `All Logs (${logs.length})` : src;
+              return (
+                <button
+                  key={src}
+                  type="button"
+                  onClick={() => setSourceFilter(src)}
+                  className={`px-2.5 py-1 rounded text-[11.5px] font-medium border transition-colors ${
+                    active
+                      ? 'bg-[#EBF5FF] border-[#0078D4] text-[#0078D4]'
+                      : 'bg-[#F8FAFC] border-[#E2E8F0] text-[#5C6A79] hover:text-[#0F1115] hover:border-[#CBD5E1]'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center gap-2">
+            {(
+              [
+                ['INFO', 'bg-[#EBF5FF] text-[#0078D4] border-[#0078D4]/30'],
+                ['WARN', 'bg-[#FFF4CE] text-[#D83B01] border-[#D83B01]/30'],
+                ['ERROR', 'bg-[#FDE7E9] text-[#A80000] border-[#A80000]/30'],
+                ['DEBUG', 'bg-[#EDF2F7] text-[#5C6A79] border-[#CBD5E1]'],
+              ] as const
+            ).map(([lvl, activeCls]) => (
+              <button
+                key={lvl}
+                type="button"
+                onClick={() => toggleLevel(lvl)}
+                className={`px-2 py-0.5 rounded text-[10.5px] font-mono font-medium border transition-opacity ${activeCls} ${
+                  activeLevels[lvl] ? 'opacity-100' : 'opacity-35'
+                }`}
+              >
+                {lvl}
+              </button>
+            ))}
+
+            <div className="relative ml-1">
+              <Search className="w-3.5 h-3.5 text-[#8B949E] absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={logSearch}
+                onChange={(e) => setLogSearch(e.target.value)}
+                placeholder="Search"
+                className="w-44 h-7 pl-8 pr-2.5 bg-[#EDF2F7] border border-[#CBD5E1] rounded text-[11.5px] text-[#0F1115] placeholder-[#8B949E] focus:outline-none focus:bg-[#FFFFFF] focus:border-[#0078D4]"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="divide-y divide-[#E2E8F0] max-h-[260px] overflow-y-auto font-mono text-[11.5px]">
+          {filteredLogs.length === 0 ? (
+            <div className="py-6 text-center text-[#5C6A79]">No logs match active filters.</div>
+          ) : (
+            filteredLogs.map((log) => (
+              <div
+                key={log.id}
+                className="py-2 px-1 flex items-center gap-4 hover:bg-[#F8FAFC] transition-colors"
+              >
+                <span className="text-[#8B949E] tabular-nums shrink-0">{log.timestampStr}</span>
+                <span
+                  className={`w-14 shrink-0 font-medium ${
+                    log.level === 'WARN'
+                      ? 'text-[#D83B01]'
+                      : log.level === 'ERROR'
+                        ? 'text-[#A80000]'
+                        : log.level === 'DEBUG'
+                          ? 'text-[#5C6A79]'
+                          : 'text-[#0078D4]'
+                  }`}
+                >
+                  [{log.level}]
+                </span>
+                <span className="text-[#5C6A79] w-32 shrink-0">[{log.source}]</span>
+                <span className="text-[#0F1115] truncate">{log.message}</span>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

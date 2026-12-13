@@ -1,11 +1,214 @@
 <div align="center">
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+# TensorStreamer
 
-  <h1>Built with AI Studio</h2>
+**Node-Based Visual IDE for NVIDIA CUDA, TensorRT, and DeepStream Pipelines**
 
-  <p>The fastest path from prompt to production with Gemini.</p>
-
-  <a href="https://aistudio.google.com/apps">Start building</a>
+[![Version](https://img.shields.io/badge/version-v2.4.0-0078D4?style=flat-square)](./package.json)
+[![TypeScript](https://img.shields.io/badge/TypeScript-7.0-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![React](https://img.shields.io/badge/React-19-0078D4?style=flat-square&logo=react&logoColor=white)](https://react.dev/)
+[![Express](https://img.shields.io/badge/Express-4.21-1E293B?style=flat-square&logo=express&logoColor=white)](https://expressjs.com/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Drizzle%20ORM-336791?style=flat-square&logo=postgresql&logoColor=white)](https://orm.drizzle.team/)
+[![NVIDIA CUDA](https://img.shields.io/badge/NVIDIA-CUDA%2012%20%7C%20TensorRT%20%7C%20DeepStream-76B900?style=flat-square&logo=nvidia&logoColor=white)](https://developer.nvidia.com/tensorrt)
+[![Nsight Systems](https://img.shields.io/badge/Profiler-Nsight%20nsys-107C41?style=flat-square&logo=nvidia&logoColor=white)](https://developer.nvidia.com/nsight-systems)
 
 </div>
+
+---
+
+**TensorStreamer** is a full-stack GPU engineering IDE built to design, validate, inspect, compile, and profile real-time computer vision and inference pipelines. It pairs a Fluent UI Light React Flow canvas (engineering grid-line backdrop) and Netron-style dot-grid DAG model inspector with an internal Node/Express control plane and an in-process Python GPU worker (`NVML`, `nvcc`/`NVRTC`, `TensorRT`/`trtexec`, `DeepStream`, `PyTorch`, and `Nsight Systems`).
+
+---
+
+## Screenshots
+
+### 1. Workspaces & 10 Starter Presets Hub
+Manage saved pipelines, clone or export workspace graphs as JSON, or launch immediately from **10 curated starter presets** spanning Simple to Advanced multi-stream architectures.
+
+![Workspaces and Starter Presets Hub](./docs/workspaces_hub.jpg)
+
+### 2. Visual Node Graph Editor (`42` Typed Nodes — Light Grid-Line Canvas)
+Compose execution DAGs on a clean light engineering grid-line canvas (`#F8FAFC` / `#E2E8F0` lines) using **42 nodes** across `Sources`, `DeepStream`, `CUDA Kernels (.cu)`, `TensorRT`, and `Sinks & Outputs`. Every node features an n8n-style left icon tile, pastel category strip, node-level parameter editor, live inline `.cu` compiler, and strict port-type interconnect validation (`NVMM Stream`, `CUDA Memory`, `Tensor NCHW`, `JSON Metadata`).
+
+![Node Editor Execution Canvas](./docs/node_editor_canvas.jpg)
+
+### 3. Netron-Style Model Inspector & TensorRT `.engine` Builder (Light Dot-Grid Viewer)
+Load `.onnx` or `.pt`/`.pth` models from upload or local disk, visualize full multi-branch operator topologies on a light dot-grid canvas (`#F8FAFC` / `#CBD5E1` dots) using `@dagrejs/dagre` Sugiyama DAG layout without node overlap, analyze fusible `Conv+Activation` pairs, and compile optimized FP32/FP16/INT8 `.engine` binaries.
+
+![Model Inspector and TensorRT Converter](./docs/model_inspector_netron.jpg)
+
+### 4. Resource Monitor & Nsight Systems Profiling
+Monitor live NVML GPU utilization, VRAM allocation, temperature, power draw, PCIe H2D/D2H throughput, Nsight CUDA stream concurrency swimlanes, host capability matrix, and persisted `nsys` profiling runs.
+
+![Resource Monitoring and Nsight Telemetry](./docs/nsight_telemetry.jpg)
+
+---
+
+## Key Capabilities
+
+- **Mandatory Account Auth & Workspace Isolation:** PBKDF2-HMAC-SHA256 user registration & session authentication guarding all control-plane endpoints and WebSocket streams.
+- **42 Typed Pipeline Nodes:**
+  - **Sources (`7`):** RTSP Stream, V4L2 Camera, Video File (NVDEC), GStreamer AppSrc, CUDA H2D Upload, CUDA IPC Shared Memory, Tensor Calibration Batch.
+  - **DeepStream (`11`):** `NvStreamMux`, `NvDsVideoConvert`, CUDA-to-NVMM Surface Bridge, `nvinfer` (PGIE), Secondary Classifier (SGIE), `NvTracker` (`ByteTrack`/`NvDCF`), `NvDsAnalytics` (ROI & Line Crossing), `NvMultiStreamTiler`, `NvOSD`, `NvDsMeta` JSON Extractor, Metadata JSON Aggregator.
+  - **CUDA Kernels (`11`):** NV12->RGB Color Convert, Bilateral Spatial Filter, Canny/Sobel Edge, Perspective Warp/Dewarp, Hardware Optical Flow (`NVOF`), ROI Crop & Batch Split, Bilinear Resize & Tensor Pack, FP32<->FP16 Cast, Warp Softmax/Argmax, Inline `.cu` Kernel (`nvcc`/`NVRTC`), Tensor Unpack/D2H.
+  - **TensorRT (`7`):** `execute_async_v3` Engine Inference, Multi-Stream Ensemble, `IInt8EntropyCalibrator2`, `EfficientNMS`, Pose/Segmentation Decoder, ReID Feature Embedding, Metric Depth Postproc.
+  - **Sinks & Outputs (`6`):** `NvENC` H.264/H.265 Writer, RTSP/WebRTC Egress, JSON/Kafka Sink, REST Webhook Dispatcher, CUDA D2H Host Sink, `.npy` Tensor Checkpoint Sink.
+- **10 Progressive Starter Presets (`Simple` -> `Intermediate` -> `Advanced`):** Pre-validated zero-error execution graphs ready to launch directly onto the canvas.
+- **Strict Graph Interconnect Validator:** Real-time edge compatibility enforcement (`video_stream` vs `cuda_memory` vs `tensor` vs `metadata_json`), cycle detection via Kahn's topological sort, and required-input verification.
+
+---
+
+## Project Structure
+
+```text
+tensorstreamer/
+├── deploy/
+│   └── TensorStreamer_Colab_Runner.ipynb   # Google Colab GPU setup & tunnel runner
+├── docs/                                 # README screenshots & architecture assets
+│   ├── workspaces_hub.jpg
+│   ├── node_editor_canvas.jpg
+│   ├── model_inspector_netron.jpg
+│   └── nsight_telemetry.jpg
+├── data/
+│   ├── models/                           # Uploaded/local .onnx, .pt, and compiled .engine files
+│   └── profiles/                         # Captured Nsight Systems (.nsys-rep) traces
+├── server/
+│   ├── auth.ts                           # PBKDF2 password hashing & Bearer token auth
+│   ├── onnxParser.ts                     # Zero-dependency binary ONNX protobuf DAG parser
+│   ├── ptParser.ts                       # PyTorch (.pt/.pth) ZIP/pickle structure parser
+│   ├── store.ts                          # PostgreSQL (Drizzle) + memory-fallback persistence
+│   └── workerManager.ts                  # Internal NDJSON stdin/stdout IPC to Python worker
+├── src/
+│   ├── components/
+│   │   ├── AuthScreen.tsx                # Login & registration gate (min 8-char password)
+│   │   ├── ModelInspectorView.tsx        # Netron-style Dagre DAG viewer & TRT converter
+│   │   ├── NodeEditorView.tsx            # React Flow execution canvas & CUDA .cu modal
+│   │   ├── NodeLibraryCatalog.tsx        # 42 typed CUDA/TRT/DeepStream nodes + icons
+│   │   ├── StudioShell.tsx               # Persistent 52px header, 48px rail & Ctrl+K search
+│   │   ├── TelemetryMonitorView.tsx      # NVML KPIs, Nsight swimlanes & capability matrix
+│   │   └── WorkspacesView.tsx            # Workspace hub, JSON import/export & 10 presets modal
+│   ├── db/
+│   │   ├── drizzle.config.ts             # Drizzle Kit schema migration config
+│   │   ├── index.ts                      # PostgreSQL pg.Pool initialization
+│   │   └── schema.ts                     # tensorstreamer schema tables
+│   ├── hooks/
+│   │   └── useStudioSocket.ts            # Authenticated WebSocket telemetry & log subscriber
+│   ├── types/
+│   │   └── studio.ts                     # Shared full-stack TypeScript domain contracts
+│   ├── utils/
+│   │   ├── graphValidation.ts            # Port type compatibility & topological DAG validator
+│   │   ├── netronLayout.ts               # @dagrejs/dagre hierarchical Netron graph layout
+│   │   └── presetCatalog.ts              # 10 progressive starter pipeline presets
+│   ├── App.tsx                           # Authenticated client router & state orchestration
+│   ├── index.css                         # Fluent UI Light & Azure Studio design tokens
+│   └── main.tsx
+├── worker/
+│   ├── gpu_worker.py                     # Internal Python GPU runtime (NVML, CUDA, TRT, nsys)
+│   └── requirements.txt                  # Python CUDA/TensorRT/ONNX/NVML dependencies
+├── server.ts                             # Unified Express + Vite/static + WS + IPC server
+├── package.json
+├── tsconfig.json
+├── vite.config.ts
+└── .env.example
+```
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart LR
+    UI["React 19 SPA<br/>React Flow · Dagre Netron · WS Client"]
+    API["Express Control Plane (server.ts)<br/>REST API · Bearer Auth · WebSocket /ws/client"]
+    DB[("PostgreSQL<br/>Drizzle ORM<br/>(tensorstreamer schema)")]
+    PY["Internal Python GPU Worker<br/>worker/gpu_worker.py<br/>(stdin/stdout NDJSON IPC)"]
+    HW["NVIDIA Runtime Stack<br/>NVML · nvcc/NVRTC · TensorRT/trtexec<br/>DeepStream/GStreamer · PyTorch · nsys"]
+
+    UI <-->|"HTTP + WS (Authenticated)"| API
+    API <-->|"pg Pool / Drizzle"| DB
+    API <-->|"Internal Child Process IPC"| PY
+    PY <-->|"Native C++/Python Bindings & CLI"| HW
+```
+
+1. **Frontend Client (`src/`):** Serves a unified Fluent UI Light workspace shell on port `3000`, streaming live telemetry, Nsight trace lanes, TensorRT build progress, and worker logs over an authenticated WebSocket (`/ws/client`).
+2. **Control Plane (`server.ts` & `server/`):** Express server hosting REST APIs (`/api/auth/*`, `/api/workspaces/*`, `/api/models/*`, `/api/cuda/compile`, `/api/telemetry/*`), binary ONNX/PyTorch model parsing, graph validation, and Vite middleware in dev (or `dist/` static serving in production).
+3. **Database Layer (`src/db/`):** PostgreSQL persistence via Drizzle ORM (`users`, `workers`, `workspaces`, `models`, `profiling_runs`, `system_logs`) with automatic in-memory fallback when `DB_HOST` is unconfigured.
+4. **Internal Python GPU Worker (`worker/gpu_worker.py`):** Spawned directly by the Node process over local `stdin`/`stdout` NDJSON IPC—no remote HTTP worker hops—probing real host GPU capabilities and executing CUDA compilation, TensorRT engine builds, DeepStream pipelines, and `nsys` captures.
+
+---
+
+## Tech Stack
+
+| Layer | Technologies |
+| :--- | :--- |
+| **Frontend** | React 19, TypeScript 7, Tailwind CSS v4, `@xyflow/react` v13, `@dagrejs/dagre`, `lucide-react` |
+| **Backend & IPC** | Node.js 22, Express 4, `ws` WebSockets, `tsx`, NDJSON Child-Process IPC |
+| **Database & ORM** | PostgreSQL (`pg`), Drizzle ORM & Drizzle Kit |
+| **GPU / AI Worker** | Python 3, `pynvml`, `cuda-python` / `cupy`, `nvcc` / `NVRTC`, `tensorrt` / `trtexec`, `DeepStream` / `GStreamer`, `onnx`, `torch`, `nsys` |
+| **Tooling** | Vite 8, TypeScript (`tsc --noEmit`), ESBuild |
+
+---
+
+## How to Build & Run Locally
+
+### 1. Prerequisites
+- **Node.js** `>= 20.x` and **npm**
+- **Python** `>= 3.10`
+- **PostgreSQL** `>= 15` (optional for local UI preview; required for persistent storage)
+- *(Optional for live GPU execution)* NVIDIA Driver + CUDA Toolkit (`nvcc`), TensorRT (`trtexec`), DeepStream SDK (`gst-inspect-1.0`), and Nsight Systems (`nsys`).
+
+### 2. Configure Environment
+```bash
+cp .env.example .env
+```
+Edit `.env` with your PostgreSQL credentials (`DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`) and `PORT=3000`.
+
+### 3. Install Dependencies
+```bash
+# Node.js / Frontend / Express dependencies
+npm install
+
+# Python worker dependencies (on GPU / Linux host)
+pip install -r worker/requirements.txt
+```
+
+### 4. Push Database Schema
+```bash
+npm run db:push
+```
+
+### 5. Run in Development or Production Build
+```bash
+# Development (Express + Vite HMR-disabled middleware on port 3000)
+npm run dev
+
+# Type-check & Production Frontend Build
+npm run lint
+npm run build
+
+# Start Production Server
+npm start
+```
+Open `http://localhost:3000`, register an account (password minimum 8 characters), and choose **Starter Presets (10)** or upload a `.onnx`/`.pt` model.
+
+---
+
+## How to Deploy
+
+### Option A: Self-Hosted GPU Server / Workstation / VM (Docker-ready Linux + NVIDIA)
+1. Provision Ubuntu 22.04/24.04 with NVIDIA Container Toolkit or native CUDA 12.x, TensorRT 10.x, DeepStream, Nsight Systems, Node.js 22, Python 3.10+, and PostgreSQL.
+2. Clone the repository and configure `.env` with production PostgreSQL settings (`DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `PORT=3000`).
+3. Run:
+   ```bash
+   npm ci
+   pip install -r worker/requirements.txt
+   npm run db:push
+   npm run build
+   NODE_ENV=production npm start
+   ```
+4. Place behind a reverse proxy (Nginx / Caddy / Cloud Run) with WebSocket upgrade forwarding enabled for `/ws/client`.
+
+### Option B: Google Colab GPU Runtime (`T4` / `L4` / `A100`)
+Use the included notebook **`deploy/TensorStreamer_Colab_Runner.ipynb`**:
+1. Open `deploy/TensorStreamer_Colab_Runner.ipynb` in Google Colab and attach a GPU runtime (`T4`, `L4`, or `A100`).
+2. Run the setup cells to install PostgreSQL, Node.js, Python CUDA/TensorRT dependencies, build the app, and launch TensorStreamer on port `3000` with live internal GPU worker telemetry.
