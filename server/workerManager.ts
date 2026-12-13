@@ -212,6 +212,7 @@ class InternalWorkerManager {
     slug: string,
     profilesDir: string,
     graph?: unknown,
+    executionOrder?: string[],
   ): Promise<NsightProfileResult> {
     const requestId = `nsys-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     return new Promise((resolve) => {
@@ -231,6 +232,7 @@ class InternalWorkerManager {
         slug,
         profilesDir,
         graph,
+        executionOrder,
       });
       if (!ok) {
         clearTimeout(timer);

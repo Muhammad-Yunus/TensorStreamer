@@ -246,6 +246,8 @@ export interface NsightStreamEvent {
   startMs: number;
   durationMs: number;
   color: 'blue' | 'cyan' | 'orange' | 'amber' | 'emerald';
+  kind?: 'kernel' | 'memcpy' | 'nvtx';
+  details?: string;
 }
 
 export interface TelemetrySnapshot {

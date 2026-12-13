@@ -616,7 +616,14 @@ app.post('/api/workspaces/:id/profile', requireAuth, async (req: AuthenticatedRe
       res.status(404).json({ error: 'Workspace not found' });
       return;
     }
-    const result = await workerManager.profileNsight(ws.id, ws.slug, PROFILES_DIR, ws.graph);
+    const validation = validatePipelineGraph(ws.graph);
+    const result = await workerManager.profileNsight(
+      ws.id,
+      ws.slug,
+      PROFILES_DIR,
+      ws.graph,
+      validation.executionOrder,
+    );
     if (!result.success) {
       res.status(409).json(result);
       return;
@@ -661,10 +668,8 @@ app.post('/api/workspaces/:id/profile', requireAuth, async (req: AuthenticatedRe
       nsysReportPath: result.nsysReportPath ?? null,
       nsysObjectKey,
     });
-    if (result.timeline && result.timeline.length > 0) {
-      store.ingestTelemetry({ streamEvents: result.timeline });
-      broadcastToClients('TELEMETRY_TICK', store.getTelemetry());
-    }
+    store.ingestTelemetry({ streamEvents: result.timeline ?? [] });
+    broadcastToClients('TELEMETRY_TICK', store.getTelemetry());
     res.json({ profiled: true, run: savedRun });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });

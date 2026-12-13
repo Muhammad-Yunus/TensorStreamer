@@ -18,25 +18,45 @@ interface TelemetryMonitorViewProps {
   profilingRuns: ProfilingRunItem[];
 }
 
-function getNsightLaneColor(lane: string, label = ''): string {
+function getNsightEventColor(
+  color: string | undefined,
+  lane: string,
+  label = '',
+): string {
+  if (color === 'cyan') return '#0284C7';
+  if (color === 'emerald') return '#107C41';
+  if (color === 'amber') return '#D97706';
+  if (color === 'orange') return '#D83B01';
+  if (color === 'blue') return '#0078D4';
   const key = `${lane} ${label}`.toLowerCase();
-  if (key.includes('h2d') || key.includes('d2h') || key.includes('memcpy') || key.includes('pcie')) {
-    return '#0284C7';
+  if (key.includes('h2d') || key.includes('memcpy')) return '#0284C7';
+  if (key.includes('d2h')) return '#107C41';
+  if (key.includes('nvtx')) return '#D97706';
+  if (key.includes('trt') || key.includes('infer')) return '#D83B01';
+  return '#0078D4';
+}
+
+function formatNsightDuration(ms: number): string {
+  if (ms > 0 && ms < 0.1) {
+    return `${(ms * 1000).toFixed(1)} µs`;
   }
-  if (key.includes('stream 1') || key.includes('stream_1') || key.includes('trt') || key.includes('infer')) {
-    return '#0078D4';
-  }
-  if (
-    key.includes('stream 2') ||
-    key.includes('stream_2') ||
-    key.includes('deepstream') ||
-    key.includes('tracker') ||
-    key.includes('osd') ||
-    key.includes('mux')
-  ) {
-    return '#D97706';
-  }
-  return '#0D9488';
+  return `${ms.toFixed(3)} ms`;
+}
+
+function sortNsightLanes(lanes: string[]): string[] {
+  const rank = (lane: string) => {
+    const l = lane.toLowerCase();
+    if (l.includes('nvtx')) return 0;
+    if (l.includes('h2d')) return 1;
+    if (l.includes('d2h')) return 3;
+    return 2;
+  };
+  return [...lanes].sort((a, b) => {
+    const ra = rank(a);
+    const rb = rank(b);
+    if (ra !== rb) return ra - rb;
+    return a.localeCompare(b, undefined, { numeric: true });
+  });
 }
 
 function RealSparkline({
@@ -95,6 +115,7 @@ export const TelemetryMonitorView: React.FC<TelemetryMonitorViewProps> = ({
   });
   const [logSearch, setLogSearch] = useState('');
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
+  const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
 
   const [storageObjects, setStorageObjects] = useState<RustfsObjectItem[]>([]);
   const [storagePrefix, setStoragePrefix] = useState<string>('');
@@ -225,20 +246,38 @@ export const TelemetryMonitorView: React.FC<TelemetryMonitorViewProps> = ({
 
   const selectedRun = useMemo(() => {
     if (selectedRunId !== null) {
-      return profilingRuns.find((r) => r.id === selectedRunId) || null;
+      return profilingRuns.find((r) => r.id === selectedRunId) || profilingRuns[0] || null;
     }
     return profilingRuns[0] || null;
   }, [profilingRuns, selectedRunId]);
 
   const activeTimelineEvents = useMemo(() => {
-    if (t?.streamEvents && t.streamEvents.length > 0 && selectedRunId === null) {
-      return t.streamEvents;
+    if (selectedRun) {
+      return selectedRun.timeline ?? [];
     }
-    return selectedRun?.timeline ?? t?.streamEvents ?? [];
-  }, [t?.streamEvents, selectedRun, selectedRunId]);
+    return t?.streamEvents ?? [];
+  }, [t?.streamEvents, selectedRun]);
+
+  const timelineBounds = useMemo(() => {
+    if (activeTimelineEvents.length === 0) {
+      return { minStart: 0, maxEnd: 1, totalSpan: 1 };
+    }
+    const minStart = Math.min(...activeTimelineEvents.map((e) => e.startMs));
+    const maxEnd = Math.max(...activeTimelineEvents.map((e) => e.startMs + e.durationMs));
+    return {
+      minStart,
+      maxEnd,
+      totalSpan: Math.max(0.005, maxEnd - minStart),
+    };
+  }, [activeTimelineEvents]);
+
+  const selectedEvent = useMemo(() => {
+    if (!selectedEventId) return activeTimelineEvents[0] || null;
+    return activeTimelineEvents.find((e) => e.id === selectedEventId) || activeTimelineEvents[0] || null;
+  }, [activeTimelineEvents, selectedEventId]);
 
   const lanes = useMemo(() => {
-    return Array.from(new Set(activeTimelineEvents.map((e) => e.lane)));
+    return sortNsightLanes(Array.from(new Set(activeTimelineEvents.map((e) => e.lane))));
   }, [activeTimelineEvents]);
 
   return (
@@ -369,38 +408,120 @@ export const TelemetryMonitorView: React.FC<TelemetryMonitorViewProps> = ({
 
           {lanes.length === 0 ? (
             <div className="h-[190px] bg-[#F8FAFC] border border-[#E2E8F0] rounded flex items-center justify-center text-[12px] font-mono text-[#5C6A79] px-4 text-center">
-              No Nsight Systems (nsys) trace events recorded yet. Run Profile (Nsight) from the Node
-              Editor on a GPU host to capture real kernel &amp; memcpy lanes.
+              {selectedRun
+                ? `Run #${selectedRun.id} recorded 0 CUDA kernel or memcpy trace events. Ensure the pipeline executes CUDA/TensorRT ops on an NVIDIA GPU and re-run Profile (Nsight).`
+                : 'No Nsight Systems (nsys) trace events recorded yet. Run Profile (Nsight) from the Node Editor on a GPU host to capture real kernel & memcpy lanes.'}
             </div>
           ) : (
-            <div className="space-y-2 text-[11.5px]">
+            <div className="space-y-2.5 text-[11.5px]">
+              {/* Legend & Normalized Time Ruler */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-[#E2E8F0]">
+                <div className="flex flex-wrap items-center gap-3 text-[10.5px] font-mono text-[#5C6A79]">
+                  <span className="flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-[#D97706]" />
+                    NVTX Stage
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-[#0284C7]" />
+                    H2D Memcpy
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-[#0078D4]" />
+                    CUDA Kernel
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-[#D83B01]" />
+                    TensorRT
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-[#107C41]" />
+                    D2H Memcpy
+                  </span>
+                </div>
+                <span className="text-[10.5px] font-mono tabular-nums text-[#5C6A79]">
+                  {activeTimelineEvents.length} events • Span {formatNsightDuration(timelineBounds.totalSpan)}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-12 items-center text-[10px] font-mono tabular-nums text-[#8B949E]">
+                <div className="col-span-4 pr-3">LANE</div>
+                <div className="col-span-8 flex items-center justify-between px-0.5">
+                  <span>0.00 ms</span>
+                  <span>{formatNsightDuration(timelineBounds.totalSpan * 0.25)}</span>
+                  <span>{formatNsightDuration(timelineBounds.totalSpan * 0.5)}</span>
+                  <span>{formatNsightDuration(timelineBounds.totalSpan * 0.75)}</span>
+                  <span>{formatNsightDuration(timelineBounds.totalSpan)}</span>
+                </div>
+              </div>
+
               {lanes.map((lane) => {
                 const laneEvents = activeTimelineEvents.filter((e) => e.lane === lane);
                 return (
                   <div key={lane} className="grid grid-cols-12 items-center">
-                    <div className="col-span-4 text-[#0F1115] truncate pr-3 font-mono">{lane}</div>
-                    <div className="col-span-8 h-6 bg-[#F8FAFC] border border-[#E2E8F0] rounded relative overflow-hidden">
+                    <div className="col-span-4 text-[#0F1115] truncate pr-3 font-mono" title={lane}>
+                      {lane}
+                    </div>
+                    <div className="col-span-8 h-7 bg-[#F8FAFC] border border-[#E2E8F0] rounded relative overflow-hidden">
                       {laneEvents.map((ev) => {
-                        const laneColor = getNsightLaneColor(ev.lane, ev.label);
+                        const laneColor = getNsightEventColor(ev.color, ev.lane, ev.label);
+                        const rawLeft =
+                          ((ev.startMs - timelineBounds.minStart) / timelineBounds.totalSpan) * 100;
+                        const leftPct = Math.max(0, Math.min(98.5, rawLeft));
+                        const rawWidth = (ev.durationMs / timelineBounds.totalSpan) * 100;
+                        const widthPct = Math.max(1.5, Math.min(100 - leftPct, rawWidth));
+                        const isSelected = selectedEvent?.id === ev.id;
                         return (
-                          <div
+                          <button
                             key={ev.id}
+                            type="button"
+                            onClick={() => setSelectedEventId(ev.id)}
                             style={{
-                              left: `${Math.min(92, ev.startMs * 4)}%`,
-                              width: `${Math.max(4, Math.min(100, ev.durationMs * 4))}%`,
+                              left: `${leftPct}%`,
+                              width: `${widthPct}%`,
                               backgroundColor: laneColor,
                             }}
-                            title={`${ev.label}: ${ev.durationMs}ms`}
-                            className="absolute top-1 bottom-1 rounded px-1.5 text-[10px] font-mono tabular-nums text-white flex items-center truncate"
+                            title={`${ev.label} (${formatNsightDuration(ev.durationMs)}) — ${ev.details || ev.lane}`}
+                            className={`absolute top-1 bottom-1 rounded px-1.5 text-[10px] font-mono tabular-nums text-white flex items-center truncate text-left transition-opacity ${
+                              isSelected ? 'ring-2 ring-[#0F1115] ring-offset-1 z-10' : 'hover:opacity-90'
+                            }`}
                           >
-                            {ev.label}
-                          </div>
+                            {widthPct > 8 ? `${ev.label} (${formatNsightDuration(ev.durationMs)})` : ''}
+                          </button>
                         );
                       })}
                     </div>
                   </div>
                 );
               })}
+
+              {selectedEvent && (
+                <div className="mt-2 px-3 py-2 bg-[#F8FAFC] border border-[#E2E8F0] rounded flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className="w-2.5 h-2.5 rounded-sm shrink-0"
+                      style={{
+                        backgroundColor: getNsightEventColor(
+                          selectedEvent.color,
+                          selectedEvent.lane,
+                          selectedEvent.label,
+                        ),
+                      }}
+                    />
+                    <span className="font-semibold text-[#0F1115] truncate">
+                      {selectedEvent.label}
+                    </span>
+                    <span className="text-[#5C6A79] truncate">
+                      {selectedEvent.details || selectedEvent.lane}
+                    </span>
+                  </div>
+                  <div className="text-[#0F1115] tabular-nums shrink-0">
+                    Start +{selectedEvent.startMs.toFixed(3)} ms • Dur{' '}
+                    <span className="font-semibold text-[#0078D4]">
+                      {formatNsightDuration(selectedEvent.durationMs)}
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>

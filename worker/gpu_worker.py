@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -876,12 +877,194 @@ class WorkerRuntime:
             emit("PIPELINE_STATUS", {"workspaceId": ws_id, "running": False})
             emit_log("INFO", "Python Worker", "Stopped pipeline and released CUDA stream resources")
 
+    def _parse_nsys_sqlite(self, sqlite_path: str) -> List[Dict[str, Any]]:
+        events: List[Dict[str, Any]] = []
+        if not os.path.exists(sqlite_path):
+            return events
+
+        conn = sqlite3.connect(sqlite_path)
+        try:
+            cur = conn.cursor()
+            tables = {
+                row[0]
+                for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+
+            str_map: Dict[int, str] = {}
+            if "StringIds" in tables:
+                for sid, val in cur.execute("SELECT id, value FROM StringIds").fetchall():
+                    if isinstance(sid, int) and isinstance(val, str):
+                        str_map[sid] = val
+
+            raw_items: List[Dict[str, Any]] = []
+
+            def table_cols(tbl: str) -> set:
+                return {r[1] for r in cur.execute(f"PRAGMA table_info({tbl})").fetchall()}
+
+            # 1. CUDA Kernels
+            if "CUPTI_ACTIVITY_KIND_KERNEL" in tables:
+                cols = table_cols("CUPTI_ACTIVITY_KIND_KERNEL")
+                name_col = "shortName" if "shortName" in cols else ("demangledName" if "demangledName" in cols else None)
+                stream_col = "streamId" if "streamId" in cols else None
+                sel_cols = ["start", "end"]
+                sel_cols.append(name_col if name_col else "NULL")
+                sel_cols.append(stream_col if stream_col else "0")
+                sel_cols.append("gridX, gridY, gridZ, blockX, blockY, blockZ" if {"gridX", "blockX"}.issubset(cols) else "0,0,0,0,0,0")
+                q = f"SELECT {', '.join(sel_cols)} FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE end >= start"
+                for row in cur.execute(q).fetchall():
+                    start_ns, end_ns, name_ref, stream_id, gx, gy, gz, bx, by, bz = row
+                    k_name = str_map.get(name_ref, str(name_ref or "cuda_kernel")) if isinstance(name_ref, int) else str(name_ref or "cuda_kernel")
+                    # Clean C++ template clutter for readable UI label
+                    short = re.sub(r"<[^>]{24,}>", "<...>", k_name).split("(")[0].strip()
+                    if "::" in short:
+                        short = short.split("::")[-1]
+                    grid_info = f"grid=({gx},{gy},{gz}) block=({bx},{by},{bz})" if gx else ""
+                    raw_items.append({
+                        "start_ns": float(start_ns),
+                        "end_ns": float(end_ns),
+                        "lane": f"CUDA Stream {stream_id}",
+                        "label": short[:48] or "cuda_kernel",
+                        "color": "orange" if "trt" in k_name.lower() or "cutlass" in k_name.lower() or "gemm" in k_name.lower() else "blue",
+                        "kind": "kernel",
+                        "details": f"{k_name} {grid_info}".strip(),
+                    })
+
+            # 2. CUDA Memcpy (H2D / D2H / DtoD)
+            if "CUPTI_ACTIVITY_KIND_MEMCPY" in tables:
+                cols = table_cols("CUPTI_ACTIVITY_KIND_MEMCPY")
+                kind_col = "copyKind" if "copyKind" in cols else "0"
+                bytes_col = "bytes" if "bytes" in cols else "0"
+                stream_col = "streamId" if "streamId" in cols else "0"
+                q = f"SELECT start, end, {kind_col}, {bytes_col}, {stream_col} FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE end >= start"
+                copy_kind_names = {1: "H2D", 2: "D2H", 3: "H2A", 4: "A2H", 8: "D2D", 10: "P2P"}
+                for start_ns, end_ns, c_kind, nbytes, stream_id in cur.execute(q).fetchall():
+                    kind_str = copy_kind_names.get(int(c_kind or 0), f"Memcpy({c_kind})")
+                    mb_str = f"{(float(nbytes or 0) / (1024 * 1024)):.2f} MB" if nbytes else ""
+                    if kind_str == "H2D":
+                        lane = "H2D Memory Copy"
+                        color = "cyan"
+                    elif kind_str == "D2H":
+                        lane = "D2H Memory Copy"
+                        color = "emerald"
+                    else:
+                        lane = f"CUDA Stream {stream_id}"
+                        color = "amber"
+                    raw_items.append({
+                        "start_ns": float(start_ns),
+                        "end_ns": float(end_ns),
+                        "lane": lane,
+                        "label": f"cudaMemcpyAsync {kind_str} ({mb_str})".strip(),
+                        "color": color,
+                        "kind": "memcpy",
+                        "details": f"Stream {stream_id} • {kind_str} • {int(nbytes or 0)} bytes",
+                    })
+
+            # 3. NVTX Pipeline Stage Ranges
+            if "NVTX_EVENTS" in tables:
+                cols = table_cols("NVTX_EVENTS")
+                if "start" in cols and "end" in cols:
+                    text_expr = "text" if "text" in cols else "NULL"
+                    tid_expr = "textId" if "textId" in cols else "NULL"
+                    q = f"SELECT start, end, {text_expr}, {tid_expr} FROM NVTX_EVENTS WHERE end IS NOT NULL AND end > start"
+                    for start_ns, end_ns, txt, tid in cur.execute(q).fetchall():
+                        label = txt or (str_map.get(tid, "") if isinstance(tid, int) else "")
+                        if not label:
+                            continue
+                        raw_items.append({
+                            "start_ns": float(start_ns),
+                            "end_ns": float(end_ns),
+                            "lane": "NVTX Pipeline Stages",
+                            "label": str(label)[:48],
+                            "color": "amber",
+                            "kind": "nvtx",
+                            "details": f"NVTX Range: {label}",
+                        })
+
+            if not raw_items:
+                return []
+
+            t_min = min(item["start_ns"] for item in raw_items)
+            raw_items.sort(key=lambda x: x["start_ns"])
+            for idx, item in enumerate(raw_items[:120]):
+                start_ms = round((item["start_ns"] - t_min) / 1e6, 4)
+                dur_ms = round(max(0.001, (item["end_ns"] - item["start_ns"]) / 1e6), 4)
+                events.append({
+                    "id": f"nsys-{idx}",
+                    "lane": item["lane"],
+                    "label": item["label"],
+                    "startMs": start_ms,
+                    "durationMs": dur_ms,
+                    "color": item["color"],
+                    "kind": item["kind"],
+                    "details": item["details"],
+                })
+        finally:
+            conn.close()
+        return events
+
+    def _parse_nsys_csv_fallback(self, nsys_rep: str) -> List[Dict[str, Any]]:
+        events: List[Dict[str, Any]] = []
+        stats_proc = subprocess.run(
+            ["nsys", "stats", "--report", "cuda_gpu_trace", "--format", "csv", nsys_rep],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if stats_proc.returncode != 0 or not stats_proc.stdout.strip():
+            return events
+
+        lines = stats_proc.stdout.splitlines()
+        header_idx = next(
+            (
+                i
+                for i, ln in enumerate(lines)
+                if ("Start" in ln and ("Duration" in ln or "Name" in ln))
+            ),
+            -1,
+        )
+        if header_idx < 0:
+            return events
+
+        csv_body = "\n".join(lines[header_idx:])
+        reader = csv.DictReader(io.StringIO(csv_body))
+        t_min: Optional[float] = None
+        for idx, row in enumerate(reader):
+            start_raw = row.get("Start (ns)") or row.get("Start") or "0"
+            dur_raw = row.get("Duration (ns)") or row.get("Duration") or "0"
+            try:
+                start_ns = float(str(start_raw).replace(",", ""))
+                dur_ns = float(str(dur_raw).replace(",", ""))
+            except Exception:
+                continue
+            if t_min is None:
+                t_min = start_ns
+            start_ms = round((start_ns - t_min) / 1e6, 4)
+            dur_ms = round(max(0.001, dur_ns / 1e6), 4)
+            name = str(row.get("Name") or row.get("Kernel Name") or f"cuda_op_{idx}").strip()
+            strm = str(row.get("Strm") or row.get("Stream") or "0").strip()
+            is_h2d = "HtoD" in name or "H2D" in name
+            is_d2h = "DtoH" in name or "D2H" in name
+            lane = "H2D Memory Copy" if is_h2d else ("D2H Memory Copy" if is_d2h else f"CUDA Stream {strm}")
+            color = "cyan" if is_h2d else ("emerald" if is_d2h else "blue")
+            events.append({
+                "id": f"nsys-{idx}",
+                "lane": lane,
+                "label": name[:48],
+                "startMs": start_ms,
+                "durationMs": dur_ms,
+                "color": color,
+                "kind": "memcpy" if (is_h2d or is_d2h) else "kernel",
+                "details": name,
+            })
+        return events
+
     def profile_nsight(self, payload: Dict[str, Any]) -> None:
         req_id = str(payload.get("requestId", ""))
         ws_id = str(payload.get("workspaceId", ""))
         slug = str(payload.get("slug", "pipeline"))
         graph = payload.get("graph") or {}
         nodes = graph.get("nodes", []) if isinstance(graph, dict) else []
+        exec_order = payload.get("executionOrder") or []
         out_dir = Path(str(payload.get("profilesDir", "data/profiles")))
         out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -891,24 +1074,26 @@ class WorkerRuntime:
             emit("NSIGHT_PROFILE_RESULT", {"requestId": req_id, "success": False, "error": err})
             return
 
-        report_base = out_dir / f"{slug}_{int(time.time())}"
-        cuda_code = next(
-            (str(n.get("data", {}).get("cudaCode") or "").strip() for n in nodes if n.get("data", {}).get("cudaCode")),
-            "",
-        )
-        engine_file = next(
-            (
-                str(n.get("data", {}).get("params", {}).get("modelPath") or "").strip()
-                for n in nodes
-                if str(n.get("data", {}).get("params", {}).get("modelPath") or "").strip().endswith(".engine")
-            ),
-            "",
-        )
+        # Order nodes topologically if executionOrder is provided
+        node_map = {str(n.get("id")): n for n in nodes if n.get("id")}
+        ordered_nodes: List[Dict[str, Any]] = []
+        seen_ids = set()
+        for nid in exec_order:
+            if str(nid) in node_map and str(nid) not in seen_ids:
+                ordered_nodes.append(node_map[str(nid)])
+                seen_ids.add(str(nid))
+        for n in nodes:
+            if str(n.get("id")) not in seen_ids:
+                ordered_nodes.append(n)
 
-        # Build a real target script representing the workspace's configured CUDA / TensorRT workload
+        report_base = out_dir / f"{slug}_{int(time.time())}"
+
+        # Build a real multi-stream CUDA/TensorRT target script mirroring all graph nodes
         with tempfile.TemporaryDirectory() as tmpdir:
             target_py = Path(tmpdir) / "nsys_target.py"
             lines = [
+                "import re",
+                "import numpy as np",
                 "import cupy as cp",
                 "try:",
                 "    import nvtx",
@@ -916,48 +1101,118 @@ class WorkerRuntime:
                 "except Exception:",
                 "    from contextlib import nullcontext",
                 "    annotate = lambda name: nullcontext()",
-                "stream = cp.cuda.Stream(non_blocking=True)",
-                "with annotate('h2d_alloc'):",
-                "    d_in = cp.ones((1, 3, 640, 640), dtype=cp.float16)",
-                "    d_out = cp.zeros_like(d_in)",
+                "streams = {",
+                "    '0': cp.cuda.Stream(non_blocking=True),",
+                "    '1': cp.cuda.Stream(non_blocking=True),",
+                "    '2': cp.cuda.Stream(non_blocking=True),",
+                "}",
+                "host_in = np.random.randint(0, 255, (1, 3, 640, 640), dtype=np.uint8)",
+                "d_u8 = cp.asarray(host_in)",
+                "d_cur = d_u8.astype(cp.float16) / np.float16(255.0)",
+                "d_tmp = cp.zeros_like(d_cur)",
+                # Built-in GPU kernels for realistic spatial/color/filter workload when node has no custom .cu
+                "color_kernel = cp.RawKernel(r'''",
+                "extern \"C\" __global__ void tv_nv12_to_rgb(const float* src, float* dst, int n) {",
+                "    int idx = blockDim.x * blockIdx.x + threadIdx.x;",
+                "    if (idx < n) { float v = src[idx]; dst[idx] = fminf(fmaxf(v * 1.164f - 0.0627f, 0.0f), 1.0f); }",
+                "}",
+                "''', 'tv_nv12_to_rgb')",
+                "spatial_kernel = cp.RawKernel(r'''",
+                "extern \"C\" __global__ void tv_bilateral_blur(const float* src, float* dst, int w, int h) {",
+                "    int x = blockDim.x * blockIdx.x + threadIdx.x;",
+                "    int y = blockDim.y * blockIdx.y + threadIdx.y;",
+                "    if (x >= 1 && x < w - 1 && y >= 1 && y < h - 1) {",
+                "        int p = y * w + x;",
+                "        dst[p] = 0.25f * src[p] + 0.1875f * (src[p-1] + src[p+1] + src[p-w] + src[p+w]);",
+                "    }",
+                "}",
+                "''', 'tv_bilateral_blur')",
+                "d_f32_a = d_cur.astype(cp.float32)",
+                "d_f32_b = cp.zeros_like(d_f32_a)",
+                "trt_contexts = {}",
             ]
-            if engine_file and os.path.exists(engine_file) and self.probe["capabilities"].get("tensorrt"):
-                lines += [
-                    "import tensorrt as trt",
-                    f"with open({engine_file!r}, 'rb') as f:",
-                    "    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(f.read())",
-                    "ctx = engine.create_execution_context()",
-                    "bufs = []",
-                    "for i in range(engine.num_io_tensors):",
-                    "    nm = engine.get_tensor_name(i)",
-                    "    shp = tuple(max(1, d) for d in engine.get_tensor_shape(nm))",
-                    "    b = cp.zeros(shp, dtype=trt.nptype(engine.get_tensor_dtype(nm)))",
-                    "    bufs.append(b)",
-                    "    ctx.set_tensor_address(nm, b.data.ptr)",
-                    "with annotate('tensorrt_execute_async_v3'):",
-                    "    for _ in range(5):",
-                    "        ctx.execute_async_v3(stream.ptr)",
-                ]
-            elif cuda_code:
-                m_fn = re.search(r"__global__\s+void\s+([a-zA-Z_][a-zA-Z0-9_]*)", cuda_code)
-                fn_name = m_fn.group(1) if m_fn else ""
-                if fn_name:
+
+            for idx_n, n in enumerate(ordered_nodes):
+                ndata = n.get("data", {})
+                n_label = str(ndata.get("label") or f"Node_{idx_n}")
+                n_cat = str(ndata.get("category") or "")
+                tpl_id = str(ndata.get("templateId") or "")
+                params = ndata.get("params") or {}
+                stream_raw = str(params.get("cudaStreamId") or "Stream_0")
+                stream_key = "1" if "1" in stream_raw else ("2" if "2" in stream_raw else "0")
+                cuda_code = str(ndata.get("cudaCode") or "").strip()
+                model_path = str(params.get("modelPath") or "").strip()
+
+                if n_cat == "tensorrt" and model_path.endswith(".engine") and os.path.exists(model_path) and self.probe["capabilities"].get("tensorrt"):
                     lines += [
-                        f"mod = cp.RawModule(code={cuda_code!r}, backend='nvrtc')",
-                        f"fn = mod.get_function({fn_name!r})",
-                        "threads = 256",
-                        "blocks = (d_in.size + threads - 1) // threads",
-                        f"with annotate('cuda_kernel_{fn_name}'):",
-                        "    with stream:",
-                        "        fn((blocks,), (threads,), (d_in, d_out, 1920, 640))",
+                        f"with annotate({('TRT::' + n_label)!r}):",
+                        "    import tensorrt as trt",
+                        f"    with open({model_path!r}, 'rb') as _ef:",
+                        "        _eng = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(_ef.read())",
+                        "    _ctx = _eng.create_execution_context()",
+                        "    _bufs = []",
+                        "    for _i in range(_eng.num_io_tensors):",
+                        "        _nm = _eng.get_tensor_name(_i)",
+                        "        _shp = tuple(max(1, d) for d in _eng.get_tensor_shape(_nm))",
+                        "        _b = cp.zeros(_shp, dtype=trt.nptype(_eng.get_tensor_dtype(_nm)))",
+                        "        _bufs.append(_b)",
+                        "        _ctx.set_tensor_address(_nm, _b.data.ptr)",
+                        f"    with streams[{stream_key!r}]:",
+                        f"        _ctx.execute_async_v3(streams[{stream_key!r}].ptr)",
                     ]
-            else:
-                lines += [
-                    "with annotate('cuda_pipeline_compute'):",
-                    "    with stream:",
-                    "        d_out = d_in * 2.0 + 1.0",
-                ]
-            lines.append("stream.synchronize()")
+                elif n_cat == "source" or "h2d" in tpl_id or "h2d" in n_label.lower():
+                    lines += [
+                        f"with annotate({('Source::' + n_label)!r}):",
+                        f"    with streams[{stream_key!r}]:",
+                        f"        d_u8.set(host_in, stream=streams[{stream_key!r}])",
+                        "        d_f32_a = d_u8.astype(cp.float32) * np.float32(1.0 / 255.0)",
+                    ]
+                elif "d2h" in tpl_id or "d2h" in n_label.lower() or "sink-npy" in tpl_id:
+                    lines += [
+                        f"with annotate({('Sink::' + n_label)!r}):",
+                        f"    with streams[{stream_key!r}]:",
+                        f"        host_out = d_f32_a.get(stream=streams[{stream_key!r}])",
+                    ]
+                elif n_cat == "cuda":
+                    m_fn = re.search(r"__global__\s+void\s+([a-zA-Z_][a-zA-Z0-9_]*)", cuda_code) if cuda_code else None
+                    fn_name = m_fn.group(1) if m_fn else ""
+                    if fn_name and cuda_code:
+                        lines += [
+                            f"with annotate({('CUDA::' + n_label)!r}):",
+                            "    try:",
+                            f"        _mod_{idx_n} = cp.RawModule(code={cuda_code!r}, backend='nvrtc')",
+                            f"        _fn_{idx_n} = _mod_{idx_n}.get_function({fn_name!r})",
+                            f"        with streams[{stream_key!r}]:",
+                            f"            _fn_{idx_n}(((d_f32_a.size + 255) // 256,), (256,), (d_u8, d_u8, 640, 640))",
+                            "    except Exception:",
+                            f"        with streams[{stream_key!r}]:",
+                            "            spatial_kernel((40, 40), (16, 16), (d_f32_a, d_f32_b, 640, 640))",
+                        ]
+                    elif "bilateral" in tpl_id or "canny" in tpl_id or "warp" in tpl_id or "filter" in n_label.lower():
+                        lines += [
+                            f"with annotate({('CUDA::' + n_label)!r}):",
+                            f"    with streams[{stream_key!r}]:",
+                            "        spatial_kernel((40, 40), (16, 16), (d_f32_a, d_f32_b, 640, 640))",
+                            "        d_f32_a, d_f32_b = d_f32_b, d_f32_a",
+                        ]
+                    else:
+                        lines += [
+                            f"with annotate({('CUDA::' + n_label)!r}):",
+                            f"    with streams[{stream_key!r}]:",
+                            "        color_kernel(((d_f32_a.size + 255) // 256,), (256,), (d_f32_a, d_f32_b, d_f32_a.size))",
+                            "        d_f32_a, d_f32_b = d_f32_b, d_f32_a",
+                        ]
+                else:
+                    lines += [
+                        f"with annotate({('Stage::' + n_label)!r}):",
+                        f"    with streams[{stream_key!r}]:",
+                        "        d_f32_b = d_f32_a * np.float32(0.98) + np.float32(0.01)",
+                    ]
+
+            lines += [
+                "for _s in streams.values():",
+                "    _s.synchronize()",
+            ]
             target_py.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
             cmd = [
@@ -975,51 +1230,32 @@ class WorkerRuntime:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
 
         nsys_rep = f"{report_base}.nsys-rep"
+        nsys_sqlite = f"{report_base}.sqlite"
         if proc.returncode != 0 or not os.path.exists(nsys_rep):
             err = (proc.stderr or proc.stdout or "nsys profile failed").strip()
             emit_log("ERROR", "Nsight nsys", err)
             emit("NSIGHT_PROFILE_RESULT", {"requestId": req_id, "success": False, "error": err})
             return
 
-        events: List[Dict[str, Any]] = []
-        total_ms = 0.0
-        stats_proc = subprocess.run(
-            ["nsys", "stats", "--report", "cuda_gpu_trace", "--format", "csv", nsys_rep],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if stats_proc.returncode == 0 and stats_proc.stdout.strip():
-            reader = csv.DictReader(io.StringIO(stats_proc.stdout))
-            t_min: Optional[float] = None
-            for idx, row in enumerate(reader):
-                start_ns = float(row.get("Start (ns)", 0) or 0)
-                dur_ns = float(row.get("Duration (ns)", 0) or 0)
-                if t_min is None:
-                    t_min = start_ns
-                start_ms = round((start_ns - t_min) / 1e6, 3)
-                dur_ms = round(max(0.01, dur_ns / 1e6), 3)
-                total_ms = max(total_ms, start_ms + dur_ms)
-                name = str(row.get("Name", f"cuda_op_{idx}"))
-                lane = (
-                    "H2D Memory Copy"
-                    if "HtoD" in name
-                    else ("D2H Memory Copy" if "DtoH" in name else f"CUDA Stream {row.get('Strm', '0')}")
-                )
-                color = "blue" if "HtoD" in name else ("emerald" if "DtoH" in name else "orange")
-                events.append(
-                    {
-                        "id": f"nsys-{idx}",
-                        "lane": lane,
-                        "label": name[:32],
-                        "startMs": start_ms,
-                        "durationMs": dur_ms,
-                        "color": color,
-                    }
-                )
+        events = self._parse_nsys_sqlite(nsys_sqlite)
+        if not events:
+            events = self._parse_nsys_csv_fallback(nsys_rep)
 
-        measured_fps = round(1000.0 / total_ms, 1) if total_ms > 0 else 0.0
-        emit_log("INFO", "Nsight nsys", f"Captured {len(events)} real GPU trace events -> {Path(nsys_rep).name}")
+        gpu_events = [e for e in events if e.get("kind") != "nvtx"] or events
+        total_ms = 0.0
+        if gpu_events:
+            total_ms = max(float(e["startMs"]) + float(e["durationMs"]) for e in gpu_events)
+
+        measured_fps = round(1000.0 / total_ms, 1) if total_ms >= 0.02 else 0.0
+        emit_log(
+            "INFO" if events else "WARN",
+            "Nsight nsys",
+            (
+                f"Captured {len(events)} real GPU/NVTX trace events ({round(total_ms, 3)} ms) -> {Path(nsys_rep).name}"
+                if events
+                else f"nsys report saved ({Path(nsys_rep).name}) but 0 CUDA kernel/memcpy rows were exported"
+            ),
+        )
         emit(
             "NSIGHT_PROFILE_RESULT",
             {

@@ -108,25 +108,25 @@ const CATEGORY_HEADER_STYLES: Record<
   },
 };
 
-function getSwimlaneColor(lane: string, label = ''): string {
+function getSwimlaneColor(color: string | undefined, lane: string, label = ''): string {
+  if (color === 'cyan') return '#0284C7';
+  if (color === 'emerald') return '#107C41';
+  if (color === 'amber') return '#D97706';
+  if (color === 'orange') return '#D83B01';
+  if (color === 'blue') return '#0078D4';
   const key = `${lane} ${label}`.toLowerCase();
-  if (key.includes('h2d') || key.includes('d2h') || key.includes('memcpy') || key.includes('pcie')) {
-    return '#0284C7';
+  if (key.includes('h2d') || key.includes('memcpy')) return '#0284C7';
+  if (key.includes('d2h')) return '#107C41';
+  if (key.includes('nvtx')) return '#D97706';
+  if (key.includes('trt') || key.includes('infer')) return '#D83B01';
+  return '#0078D4';
+}
+
+function formatDockNsightDuration(ms: number): string {
+  if (ms > 0 && ms < 0.1) {
+    return `${(ms * 1000).toFixed(1)} µs`;
   }
-  if (key.includes('stream 1') || key.includes('stream_1') || key.includes('trt') || key.includes('infer')) {
-    return '#0078D4';
-  }
-  if (
-    key.includes('stream 2') ||
-    key.includes('stream_2') ||
-    key.includes('deepstream') ||
-    key.includes('tracker') ||
-    key.includes('osd') ||
-    key.includes('mux')
-  ) {
-    return '#D97706';
-  }
-  return '#0D9488';
+  return `${ms.toFixed(3)} ms`;
 }
 
 function PipelineNode({ data, selected }: NodeProps<Node<PipelineNodeData>>) {
@@ -1453,30 +1453,71 @@ export const NodeEditorView: React.FC<NodeEditorViewProps> = ({
                       CUDA &amp; NVTX kernel events.
                     </div>
                   ) : (
-                    <div className="space-y-1.5 text-[11px]">
-                      {telemetry.streamEvents.slice(0, 8).map((ev) => {
-                        const laneColor = getSwimlaneColor(ev.lane, ev.label);
-                        return (
-                          <div key={ev.id} className="grid grid-cols-12 items-center">
-                            <div className="col-span-4 text-[#0F1115] truncate pr-2 font-mono">
-                              {ev.lane}
+                    (() => {
+                      const events = telemetry.streamEvents;
+                      const minStart = Math.min(...events.map((e) => e.startMs));
+                      const maxEnd = Math.max(...events.map((e) => e.startMs + e.durationMs));
+                      const totalSpan = Math.max(0.005, maxEnd - minStart);
+                      const laneRank = (l: string) => {
+                        const lo = l.toLowerCase();
+                        if (lo.includes('nvtx')) return 0;
+                        if (lo.includes('h2d')) return 1;
+                        if (lo.includes('d2h')) return 3;
+                        return 2;
+                      };
+                      const lanes = Array.from(new Set(events.map((e) => e.lane))).sort((a, b) => {
+                        const ra = laneRank(a);
+                        const rb = laneRank(b);
+                        return ra !== rb ? ra - rb : a.localeCompare(b, undefined, { numeric: true });
+                      });
+                      return (
+                        <div className="space-y-1.5 text-[11px]">
+                          <div className="grid grid-cols-12 items-center text-[9.5px] font-mono tabular-nums text-[#8B949E] pb-0.5">
+                            <div className="col-span-4 pr-2">
+                              {events.length} events • {formatDockNsightDuration(totalSpan)}
                             </div>
-                            <div className="col-span-8 h-5 bg-[#EDF2F7] border border-[#E2E8F0] rounded relative overflow-hidden">
-                              <div
-                                style={{
-                                  left: `${Math.min(92, ev.startMs * 5)}%`,
-                                  width: `${Math.max(4, Math.min(100, ev.durationMs * 5))}%`,
-                                  backgroundColor: laneColor,
-                                }}
-                                className="absolute top-0.5 bottom-0.5 rounded px-1.5 text-[10px] font-mono tabular-nums text-white flex items-center truncate"
-                              >
-                                {ev.label} ({ev.durationMs}ms)
-                              </div>
+                            <div className="col-span-8 flex items-center justify-between">
+                              <span>0.00 ms</span>
+                              <span>{formatDockNsightDuration(totalSpan * 0.5)}</span>
+                              <span>{formatDockNsightDuration(totalSpan)}</span>
                             </div>
                           </div>
-                        );
-                      })}
-                    </div>
+                          {lanes.map((lane) => {
+                            const laneEvents = events.filter((e) => e.lane === lane);
+                            return (
+                              <div key={lane} className="grid grid-cols-12 items-center">
+                                <div className="col-span-4 text-[#0F1115] truncate pr-2 font-mono" title={lane}>
+                                  {lane}
+                                </div>
+                                <div className="col-span-8 h-5 bg-[#EDF2F7] border border-[#E2E8F0] rounded relative overflow-hidden">
+                                  {laneEvents.map((ev) => {
+                                    const laneColor = getSwimlaneColor(ev.color, ev.lane, ev.label);
+                                    const rawLeft = ((ev.startMs - minStart) / totalSpan) * 100;
+                                    const leftPct = Math.max(0, Math.min(98.5, rawLeft));
+                                    const rawWidth = (ev.durationMs / totalSpan) * 100;
+                                    const widthPct = Math.max(1.5, Math.min(100 - leftPct, rawWidth));
+                                    return (
+                                      <div
+                                        key={ev.id}
+                                        style={{
+                                          left: `${leftPct}%`,
+                                          width: `${widthPct}%`,
+                                          backgroundColor: laneColor,
+                                        }}
+                                        title={`${ev.label} (${formatDockNsightDuration(ev.durationMs)}) — ${ev.details || ev.lane}`}
+                                        className="absolute top-0.5 bottom-0.5 rounded px-1.5 text-[10px] font-mono tabular-nums text-white flex items-center truncate"
+                                      >
+                                        {widthPct > 10 ? `${ev.label} (${formatDockNsightDuration(ev.durationMs)})` : ''}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()
                   )}
                 </div>
               </div>
