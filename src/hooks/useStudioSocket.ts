@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import type {
+  NsightProfileProgress,
   RtspEgressStatus,
   SystemLogEntry,
   SystemStatusInfo,
   TelemetrySnapshot,
   WorkerInfo,
+  WorkspaceDebugSnapshot,
 } from '../types/studio';
 
 export interface BuildProgressEvent {
@@ -27,6 +29,8 @@ export function useStudioSocket(authToken: string | null) {
   const [systemStatus, setSystemStatus] = useState<SystemStatusInfo | null>(null);
   const [buildProgress, setBuildProgress] = useState<BuildProgressEvent | null>(null);
   const [rtspEgress, setRtspEgress] = useState<RtspEgressStatus | null>(null);
+  const [nsightProgress, setNsightProgress] = useState<NsightProfileProgress | null>(null);
+  const [nodeDebugByWs, setNodeDebugByWs] = useState<Record<string, WorkspaceDebugSnapshot>>({});
   const [connected, setConnected] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
 
@@ -37,6 +41,8 @@ export function useStudioSocket(authToken: string | null) {
       setLogs([]);
       setSystemStatus(null);
       setRtspEgress(null);
+      setNsightProgress(null);
+      setNodeDebugByWs({});
       setConnected(false);
       wsRef.current?.close();
       wsRef.current = null;
@@ -96,6 +102,23 @@ export function useStudioSocket(authToken: string | null) {
             setBuildProgress(msg.payload as BuildProgressEvent);
           } else if (msg.type === 'RTSP_EGRESS_STATUS') {
             setRtspEgress((msg.payload as RtspEgressStatus | null) ?? null);
+          } else if (msg.type === 'NODE_DEBUG_SNAPSHOT') {
+            const snap = msg.payload as WorkspaceDebugSnapshot;
+            if (snap?.workspaceId) {
+              setNodeDebugByWs((prev) => ({ ...prev, [snap.workspaceId]: snap }));
+            }
+          } else if (msg.type === 'PIPELINE_STATUS') {
+            const st = msg.payload as { workspaceId?: string; running?: boolean };
+            if (st?.workspaceId && !st.running) {
+              setNodeDebugByWs((prev) => {
+                if (!(st.workspaceId! in prev)) return prev;
+                const copy = { ...prev };
+                delete copy[st.workspaceId!];
+                return copy;
+              });
+            }
+          } else if (msg.type === 'NSIGHT_PROFILE_PROGRESS') {
+            setNsightProgress((msg.payload as NsightProfileProgress | null) ?? null);
           } else if (msg.type === 'PROFILING_STATE') {
             const p = msg.payload as { liveProfiling: boolean };
             setLiveProfiling(p.liveProfiling);
@@ -131,6 +154,9 @@ export function useStudioSocket(authToken: string | null) {
     systemStatus,
     buildProgress,
     rtspEgress,
+    nsightProgress,
+    setNsightProgress,
+    nodeDebugByWs,
     connected,
   };
 }

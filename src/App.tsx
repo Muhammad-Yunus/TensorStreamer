@@ -41,6 +41,7 @@ export default function App() {
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [triggerBuildSignal, setTriggerBuildSignal] = useState(0);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [profilingNsight, setProfilingNsight] = useState(false);
 
   const {
     worker,
@@ -51,6 +52,9 @@ export default function App() {
     systemStatus,
     buildProgress,
     rtspEgress,
+    nsightProgress,
+    setNsightProgress,
+    nodeDebugByWs,
   } = useStudioSocket(authToken);
 
   const handleLogout = useCallback(async () => {
@@ -275,22 +279,36 @@ export default function App() {
   };
 
   const handleProfileNsight = async () => {
-    if (!activeWorkspace) return;
+    if (!activeWorkspace || profilingNsight) return;
     setBannerError(null);
-    const res = await authFetch(`/api/workspaces/${activeWorkspace.id}/profile`, { method: 'POST' });
-    const data = (await res.json()) as {
-      profiled?: boolean;
-      run?: ProfilingRunItem;
-      error?: string;
-    };
-    if (!res.ok || !data.profiled) {
-      setBannerError(data.error || 'Nsight profiling failed');
-      return;
+    setProfilingNsight(true);
+    setNsightProgress({
+      workspaceId: activeWorkspace.id,
+      stage: 'init',
+      progress: 6,
+      message: 'Dispatching Nsight Systems trace request to Python GPU worker...',
+      done: false,
+    });
+    try {
+      const res = await authFetch(`/api/workspaces/${activeWorkspace.id}/profile`, { method: 'POST' });
+      const data = (await res.json()) as {
+        profiled?: boolean;
+        run?: ProfilingRunItem;
+        error?: string;
+      };
+      if (!res.ok || !data.profiled) {
+        setBannerError(data.error || 'Nsight profiling failed');
+        return;
+      }
+      if (data.run) {
+        setProfilingRuns((prev) => [data.run!, ...prev]);
+      }
+      navigate('telemetry');
+    } catch (err) {
+      setBannerError((err as Error).message || 'Nsight profiling request failed');
+    } finally {
+      setProfilingNsight(false);
     }
-    if (data.run) {
-      setProfilingRuns((prev) => [data.run!, ...prev]);
-    }
-    navigate('telemetry');
   };
 
   const downloadWithAuth = async (url: string, fallbackFilename: string) => {
@@ -384,6 +402,8 @@ export default function App() {
       systemStatus={systemStatus}
       liveProfiling={liveProfiling}
       isPipelineRunning={isPipelineRunning}
+      profilingNsight={profilingNsight}
+      nsightProgress={nsightProgress}
       onNewWorkspace={() => {
         navigate('workspaces');
         setCreateModalOpen(true);
@@ -455,6 +475,7 @@ export default function App() {
               worker={worker}
               rtspEgress={rtspEgress}
               isPipelineRunning={isPipelineRunning}
+              nodeDebug={activeWorkspace ? (nodeDebugByWs[activeWorkspace.id] ?? null) : null}
             />
           )}
 

@@ -9,6 +9,7 @@ import {
   Cpu,
   Download,
   Folder,
+  Loader2,
   LogOut,
   Play,
   Plus,
@@ -23,6 +24,7 @@ import {
 } from 'lucide-react';
 import type {
   NavRoute,
+  NsightProfileProgress,
   SystemLogEntry,
   SystemStatusInfo,
   UserProfile,
@@ -42,6 +44,8 @@ interface StudioShellProps {
   systemStatus: SystemStatusInfo | null;
   liveProfiling: boolean;
   isPipelineRunning: boolean;
+  profilingNsight?: boolean;
+  nsightProgress?: NsightProfileProgress | null;
   onNewWorkspace: () => void;
   onRunPipeline: () => void;
   onProfileNsight: () => void;
@@ -73,6 +77,8 @@ export const StudioShell: React.FC<StudioShellProps> = ({
   systemStatus,
   liveProfiling,
   isPipelineRunning,
+  profilingNsight = false,
+  nsightProgress = null,
   onNewWorkspace,
   onRunPipeline,
   onProfileNsight,
@@ -91,6 +97,19 @@ export const StudioShell: React.FC<StudioShellProps> = ({
   const [notifOpen, setNotifOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [profileElapsedSec, setProfileElapsedSec] = useState(0);
+
+  useEffect(() => {
+    if (!profilingNsight) {
+      setProfileElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      setProfileElapsedSec((Date.now() - startedAt) / 1000);
+    }, 250);
+    return () => clearInterval(timer);
+  }, [profilingNsight]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -282,11 +301,26 @@ export const StudioShell: React.FC<StudioShellProps> = ({
               <button
                 type="button"
                 onClick={onProfileNsight}
-                disabled={!activeWorkspace}
-                className="h-8 px-3 disabled:opacity-50 bg-[#FFFFFF] hover:bg-[#EDF2F7] border border-[#CBD5E1] text-[#0F1115] text-[12px] font-medium rounded-md flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                disabled={!activeWorkspace || profilingNsight}
+                className={`h-8 px-3 disabled:opacity-70 border text-[12px] font-medium rounded-md flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                  profilingNsight
+                    ? 'bg-[#EBF5FF] border-[#0078D4] text-[#0078D4]'
+                    : 'bg-[#FFFFFF] hover:bg-[#EDF2F7] border-[#CBD5E1] text-[#0F1115]'
+                }`}
               >
-                <BarChart2 className="w-3.5 h-3.5 text-[#5C6A79]" />
-                <span>Profile (Nsight)</span>
+                {profilingNsight ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 text-[#0078D4] animate-spin" />
+                    <span className="tabular-nums">
+                      Profiling... {nsightProgress?.progress ?? 10}%
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <BarChart2 className="w-3.5 h-3.5 text-[#5C6A79]" />
+                    <span>Profile (Nsight)</span>
+                  </>
+                )}
               </button>
             </>
           )}
@@ -432,6 +466,38 @@ export const StudioShell: React.FC<StudioShellProps> = ({
           </div>
         </div>
       </header>
+
+      {/* Live Nsight Systems Profiling Progress Strip */}
+      {profilingNsight && (
+        <div className="shrink-0 bg-[#FFFFFF] border-b border-[#CBD5E1] px-4 py-2 z-20">
+          <div className="flex items-center justify-between gap-4 text-[11.5px]">
+            <div className="flex items-center gap-2 min-w-0">
+              <Loader2 className="w-3.5 h-3.5 text-[#0078D4] animate-spin shrink-0" />
+              <span className="font-semibold text-[#0F1115] whitespace-nowrap">
+                Nsight Systems Capture
+              </span>
+              <span className="text-[#8B949E]" aria-hidden="true">
+                ·
+              </span>
+              <span className="font-mono text-[#5C6A79] truncate">
+                {nsightProgress?.message || 'Capturing CUDA kernels & NVTX ranges via nsys...'}
+              </span>
+            </div>
+            <div className="flex items-center gap-3 font-mono tabular-nums text-[11px] shrink-0">
+              <span className="text-[#5C6A79]">{profileElapsedSec.toFixed(1)}s</span>
+              <span className="font-semibold text-[#0078D4]">
+                {nsightProgress?.progress ?? 10}%
+              </span>
+            </div>
+          </div>
+          <div className="mt-1.5 h-1.5 w-full bg-[#EDF2F7] rounded-full overflow-hidden">
+            <div
+              className="h-full bg-[#0078D4] transition-all duration-300"
+              style={{ width: `${Math.max(8, Math.min(100, nsightProgress?.progress ?? 10))}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       {/* Main Body */}
       <div className="flex-1 flex min-h-0 overflow-hidden">

@@ -699,7 +699,7 @@ export const LIBRARY_ITEMS: LibraryTemplate[] = [
     subtitle: 'Async HTTP Event Trigger',
     inputs: [{ id: 'json-in', label: 'Alert Payload JSON', dataType: 'metadata_json', required: true }],
     outputs: [],
-    defaultParams: { brokerTopic: 'alerts.webhook.v1' },
+    defaultParams: { brokerTopic: 'alerts.webhook.v1', webhookUrl: '' },
     icon: <Bell className="w-3.5 h-3.5" />,
   },
   {

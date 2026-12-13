@@ -59,6 +59,8 @@ class InternalWorkerManager {
   private shuttingDown = false;
   private profilingActive = true;
   private rtspEgress: RtspEgressStatus | null = null;
+  private latestEgressFrames = new Map<string, Buffer>();
+  private egressSubscribers = new Map<string, Set<(jpg: Buffer) => void>>();
 
   setBroadcaster(fn: BroadcastFn): void {
     this.broadcast = fn;
@@ -66,6 +68,27 @@ class InternalWorkerManager {
 
   getRtspEgress(): RtspEgressStatus | null {
     return this.rtspEgress;
+  }
+
+  getLatestEgressFrame(workspaceId: string): Buffer | null {
+    return this.latestEgressFrames.get(workspaceId) ?? null;
+  }
+
+  subscribeEgressFrames(workspaceId: string, cb: (jpg: Buffer) => void): () => void {
+    let subs = this.egressSubscribers.get(workspaceId);
+    if (!subs) {
+      subs = new Set();
+      this.egressSubscribers.set(workspaceId, subs);
+    }
+    subs.add(cb);
+    return () => {
+      const current = this.egressSubscribers.get(workspaceId);
+      if (!current) return;
+      current.delete(cb);
+      if (current.size === 0) {
+        this.egressSubscribers.delete(workspaceId);
+      }
+    };
   }
 
   isProfilingActive(): boolean {
@@ -113,6 +136,7 @@ class InternalWorkerManager {
       child.on('exit', (code, signal) => {
         this.proc = null;
         this.rtspEgress = null;
+        this.latestEgressFrames.clear();
         this.broadcast('RTSP_EGRESS_STATUS', null);
         const updated = store.updateWorker({
           pid: null,
@@ -348,6 +372,9 @@ class InternalWorkerManager {
         if (wsId && msg.type === 'PIPELINE_STATUS') {
           const running = Boolean(p['running']);
           const hasErr = Boolean(p['error']);
+          if (!running) {
+            this.latestEgressFrames.delete(wsId);
+          }
           store
             .updateWorkspace(wsId, { status: hasErr ? 'Error' : running ? 'Active' : 'Idle' })
             .catch(() => {});
@@ -361,6 +388,23 @@ class InternalWorkerManager {
             .catch(() => {});
         }
         this.broadcast(msg.type, p);
+      } else if (msg.type === 'EGRESS_FRAME') {
+        const wsId = String(p['workspaceId'] || '');
+        const b64 = String(p['jpegBase64'] || '');
+        if (wsId && b64) {
+          const jpgBuf = Buffer.from(b64, 'base64');
+          this.latestEgressFrames.set(wsId, jpgBuf);
+          const subs = this.egressSubscribers.get(wsId);
+          if (subs) {
+            for (const cb of subs) {
+              cb(jpgBuf);
+            }
+          }
+        }
+      } else if (msg.type === 'NODE_DEBUG_SNAPSHOT') {
+        this.broadcast('NODE_DEBUG_SNAPSHOT', p);
+      } else if (msg.type === 'NSIGHT_PROFILE_PROGRESS') {
+        this.broadcast('NSIGHT_PROFILE_PROGRESS', p);
       } else if (msg.type === 'NSIGHT_PROFILE_RESULT') {
         const res = p as unknown as NsightProfileResult;
         const pending = this.pendingNsight.get(res.requestId);

@@ -112,3 +112,56 @@ export async function requireAuth(
   req.authToken = token || undefined;
   next();
 }
+
+const STREAM_KEY_TTL_MS = 24 * 60 * 60 * 1000;
+
+interface StreamKeyPayload {
+  scope: 'egress_stream';
+  uid: string;
+  wid: string;
+  exp: number;
+}
+
+export function issueStreamKey(userId: string, workspaceId: string): string {
+  const payload: StreamKeyPayload = {
+    scope: 'egress_stream',
+    uid: userId,
+    wid: workspaceId,
+    exp: Date.now() + STREAM_KEY_TTL_MS,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(`stream:${encoded}`).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyStreamKey(streamKey: string, workspaceId: string): boolean {
+  if (!streamKey || !workspaceId) return false;
+  const parts = streamKey.split('.');
+  if (parts.length !== 2) return false;
+  const [encoded, sig] = parts;
+  if (!encoded || !sig) return false;
+
+  const expectedSig = crypto.createHmac('sha256', TOKEN_SECRET).update(`stream:${encoded}`).digest();
+  let providedSig: Buffer;
+  try {
+    providedSig = Buffer.from(sig, 'base64url');
+  } catch {
+    return false;
+  }
+  if (expectedSig.length !== providedSig.length || !crypto.timingSafeEqual(expectedSig, providedSig)) {
+    return false;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as StreamKeyPayload;
+    return (
+      parsed.scope === 'egress_stream' &&
+      parsed.wid === workspaceId &&
+      Boolean(parsed.uid) &&
+      typeof parsed.exp === 'number' &&
+      parsed.exp > Date.now()
+    );
+  } catch {
+    return false;
+  }
+}

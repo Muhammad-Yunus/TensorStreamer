@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import {
   addEdge,
   Background,
@@ -28,6 +28,7 @@ import {
   ChevronUp,
   Code2,
   Copy,
+  Eye,
   Globe,
   Play,
   Save,
@@ -43,14 +44,17 @@ import {
   PORT_TYPE_META,
   validatePipelineGraph,
 } from '../utils/graphValidation';
+import { getDefaultCudaCodeForTemplate } from '../utils/cudaTemplates';
 import { getNodeCanvasIcon, LIBRARY_ITEMS, type LibraryTemplate } from './NodeLibraryCatalog';
 import type {
+  NodeDebugSnapshot,
   PipelineEdgeData,
   PipelineNodeData,
   RtspEgressStatus,
   SystemLogEntry,
   TelemetrySnapshot,
   WorkerInfo,
+  WorkspaceDebugSnapshot,
   WorkspaceItem,
 } from '../types/studio';
 
@@ -64,7 +68,13 @@ interface NodeEditorViewProps {
   worker?: WorkerInfo | null;
   rtspEgress?: RtspEgressStatus | null;
   isPipelineRunning?: boolean;
+  nodeDebug?: WorkspaceDebugSnapshot | null;
 }
+
+const NodeDebugContext = createContext<{
+  enabled: boolean;
+  nodes: Record<string, NodeDebugSnapshot>;
+}>({ enabled: false, nodes: {} });
 
 const DEFAULT_CU_TEMPLATE = `extern "C" __global__
 void custom_nv12_kernel(
@@ -137,11 +147,13 @@ function formatDockNsightDuration(ms: number): string {
   return `${ms.toFixed(3)} ms`;
 }
 
-function PipelineNode({ data, selected }: NodeProps<Node<PipelineNodeData>>) {
+function PipelineNode({ id, data, selected }: NodeProps<Node<PipelineNodeData>>) {
   const inputs = getNodeInputs(data);
   const outputs = getNodeOutputs(data);
   const rows = Math.max(inputs.length, outputs.length, 1);
   const catStyle = CATEGORY_HEADER_STYLES[data.category] || CATEGORY_HEADER_STYLES.source;
+  const debugCtx = useContext(NodeDebugContext);
+  const dbg = debugCtx.enabled ? debugCtx.nodes[id] : undefined;
 
   return (
     <div
@@ -259,6 +271,27 @@ function PipelineNode({ data, selected }: NodeProps<Node<PipelineNodeData>>) {
           );
         })}
       </div>
+
+      {dbg && (
+        <div className="px-2.5 py-2 bg-[#F8FAFC] border-t border-[#E2E8F0] space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-[9.5px] font-mono">
+            <span className="text-[#0078D4] font-semibold truncate">{dbg.summary || 'active'}</span>
+            <span className="text-[#107C41] tabular-nums shrink-0">{dbg.execMs.toFixed(2)} ms</span>
+          </div>
+          {dbg.jpegBase64 && (
+            <img
+              src={`data:image/jpeg;base64,${dbg.jpegBase64}`}
+              alt={`${data.label} preview`}
+              className="w-full h-[96px] object-cover rounded border border-[#CBD5E1] bg-[#0F1115]"
+            />
+          )}
+          {!dbg.jpegBase64 && dbg.json && (
+            <div className="text-[9px] font-mono text-[#5C6A79] bg-[#FFFFFF] border border-[#E2E8F0] rounded px-1.5 py-1 line-clamp-2 break-all">
+              {JSON.stringify(dbg.json)}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -331,15 +364,26 @@ export const NodeEditorView: React.FC<NodeEditorViewProps> = ({
   worker,
   rtspEgress,
   isPipelineRunning = false,
+  nodeDebug = null,
 }) => {
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<PipelineNodeData>>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge<PipelineEdgeData>>([]);
   const [copiedRtsp, setCopiedRtsp] = useState(false);
+  const [copiedHttp, setCopiedHttp] = useState(false);
+  const [streamKeyInfo, setStreamKeyInfo] = useState<{
+    workspaceId: string;
+    mjpegPath: string;
+  } | null>(null);
+  const [showLivePreview, setShowLivePreview] = useState(false);
+  const [showNodeDebugPreviews, setShowNodeDebugPreviews] = useState(true);
+  const [previewFailed, setPreviewFailed] = useState(false);
 
   useEffect(() => {
     if (!workspace) {
       setNodes([]);
       setEdges([]);
+      setStreamKeyInfo(null);
+      setShowLivePreview(false);
       return;
     }
     setNodes(
@@ -354,7 +398,28 @@ export const NodeEditorView: React.FC<NodeEditorViewProps> = ({
         type: 'tensorEdge',
       })) as Edge<PipelineEdgeData>[],
     );
+    setShowLivePreview(false);
+    setPreviewFailed(false);
+
+    let cancelled = false;
+    void authFetch(`/api/workspaces/${workspace.id}/stream-key`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { mjpegPath?: string } | null) => {
+        if (!cancelled && data?.mjpegPath) {
+          setStreamKeyInfo({ workspaceId: workspace.id, mjpegPath: data.mjpegPath });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [workspace?.id]);
+
+  useEffect(() => {
+    if (isPipelineRunning) {
+      setPreviewFailed(false);
+    }
+  }, [isPipelineRunning]);
 
   const [leftDrawerOpen, setLeftDrawerOpen] = useState(true);
   const [rightPanelOpen, setRightPanelOpen] = useState(true);
@@ -475,7 +540,7 @@ export const NodeEditorView: React.FC<NodeEditorViewProps> = ({
         metaLines: ['Stream_0 (Async)'],
         inputs: tpl.inputs,
         outputs: tpl.outputs,
-        cudaCode: tpl.category === 'cuda' ? DEFAULT_CU_TEMPLATE : undefined,
+        cudaCode: tpl.category === 'cuda' ? getDefaultCudaCodeForTemplate(tpl.id) : undefined,
         params: {
           precision: 'FP16',
           batchSize: 1,
@@ -785,38 +850,45 @@ export const NodeEditorView: React.FC<NodeEditorViewProps> = ({
             });
           }}
         >
-          <ReactFlow
-            nodes={nodes}
-            edges={edges}
-            onNodesChange={onNodesChange}
-            onEdgesChange={onEdgesChange}
-            onNodeDragStop={() => persistGraph(nodes, edges)}
-            onConnect={onConnect}
-            isValidConnection={isValidConnection}
-            nodeTypes={nodeTypes}
-            edgeTypes={edgeTypes}
-            onNodeClick={(_e, node) => {
-              setSelectedNodeId(node.id);
-              setSelectedEdgeId(null);
-              setRightPanelOpen(true);
+          <NodeDebugContext.Provider
+            value={{
+              enabled: Boolean(isPipelineRunning && showNodeDebugPreviews),
+              nodes: nodeDebug?.nodes || {},
             }}
-            onEdgeClick={(_e, edge) => {
-              setSelectedEdgeId(edge.id);
-              setSelectedNodeId(null);
-              setRightPanelOpen(true);
-            }}
-            fitView
-            fitViewOptions={{ padding: 0.25 }}
           >
-            <Background
-              variant={BackgroundVariant.Lines}
-              color="#E2E8F0"
-              bgColor="#F8FAFC"
-              gap={24}
-              lineWidth={1}
-            />
-            <Controls position="bottom-left" />
-          </ReactFlow>
+            <ReactFlow
+              nodes={nodes}
+              edges={edges}
+              onNodesChange={onNodesChange}
+              onEdgesChange={onEdgesChange}
+              onNodeDragStop={() => persistGraph(nodes, edges)}
+              onConnect={onConnect}
+              isValidConnection={isValidConnection}
+              nodeTypes={nodeTypes}
+              edgeTypes={edgeTypes}
+              onNodeClick={(_e, node) => {
+                setSelectedNodeId(node.id);
+                setSelectedEdgeId(null);
+                setRightPanelOpen(true);
+              }}
+              onEdgeClick={(_e, edge) => {
+                setSelectedEdgeId(edge.id);
+                setSelectedNodeId(null);
+                setRightPanelOpen(true);
+              }}
+              fitView
+              fitViewOptions={{ padding: 0.25 }}
+            >
+              <Background
+                variant={BackgroundVariant.Lines}
+                color="#E2E8F0"
+                bgColor="#F8FAFC"
+                gap={24}
+                lineWidth={1}
+              />
+              <Controls position="bottom-left" />
+            </ReactFlow>
+          </NodeDebugContext.Provider>
 
           {/* Top-Left Live Interconnect Validation Badge */}
           <div className="absolute top-3 left-3 z-10 flex flex-col gap-2 max-w-md">
@@ -896,8 +968,21 @@ export const NodeEditorView: React.FC<NodeEditorViewProps> = ({
             </div>
           )}
 
-          {/* Top-Right Save Action */}
+          {/* Top-Right Save & Debug Preview Actions */}
           <div className="absolute top-3 right-3 flex items-center gap-2 z-10">
+            <button
+              type="button"
+              onClick={() => setShowNodeDebugPreviews((v) => !v)}
+              title="Toggle per-node live visual/tensor debug previews on canvas"
+              className={`h-8 px-2.5 rounded-md border text-[11.5px] font-medium flex items-center gap-1.5 transition-colors ${
+                showNodeDebugPreviews
+                  ? 'bg-[#EBF5FF] border-[#0078D4]/50 text-[#0078D4]'
+                  : 'bg-[#FFFFFF] border-[#CBD5E1] text-[#5C6A79] hover:bg-[#EDF2F7]'
+              }`}
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span>Node Previews</span>
+            </button>
             <button
               type="button"
               onClick={() => persistGraph(nodes, edges)}
@@ -1247,10 +1332,27 @@ export const NodeEditorView: React.FC<NodeEditorViewProps> = ({
                                       }
                                     })()
                                   : window.location.hostname || '127.0.0.1';
-                            const fullRtspUrl = `rtsp://${displayHost}:${rtspPort}${mountPath}`;
-                            const isBoundLive = Boolean(liveMatchesWs && rtspEgress?.active);
-                            const isUnavailable = Boolean(
-                              liveMatchesWs && rtspEgress?.backend === 'unavailable',
+                            const localRtspUrl = `rtsp://${displayHost}:${rtspPort}${mountPath}`;
+                            const publicRtspUrl = liveMatchesWs ? rtspEgress?.publicRtspUrl || null : null;
+                            const effectiveRtspUrl = publicRtspUrl || localRtspUrl;
+                            const activeMjpegPath =
+                              streamKeyInfo && streamKeyInfo.workspaceId === workspace.id
+                                ? streamKeyInfo.mjpegPath
+                                : '';
+                            const httpMjpegUrl = activeMjpegPath
+                              ? `${window.location.origin}${activeMjpegPath}`
+                              : '';
+                            const isNgrokHost = window.location.hostname.includes('ngrok');
+                            const hasNativeRtsp = Boolean(
+                              liveMatchesWs &&
+                                rtspEgress?.active &&
+                                (rtspEgress.backend === 'gst-rtsp-server' ||
+                                  rtspEgress.backend === 'mediamtx-ffmpeg'),
+                            );
+                            const hasHttpOnly = Boolean(
+                              liveMatchesWs &&
+                                rtspEgress?.active &&
+                                rtspEgress.backend === 'mjpeg-http',
                             );
 
                             return (
@@ -1258,21 +1360,23 @@ export const NodeEditorView: React.FC<NodeEditorViewProps> = ({
                                 <div className="flex items-center justify-between gap-2">
                                   <span className="text-[11px] font-semibold text-[#0F1115] flex items-center gap-1.5">
                                     <Globe className="w-3.5 h-3.5 text-[#0078D4]" />
-                                    <span>RTSP Egress Server Endpoint</span>
+                                    <span>Stream Egress Endpoints</span>
                                   </span>
                                   <span
                                     className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono border ${
-                                      isBoundLive
+                                      hasNativeRtsp
                                         ? 'bg-[#E6F4EA] border-[#107C41]/40 text-[#107C41]'
-                                        : isUnavailable
-                                          ? 'bg-[#FFF4CE] border-[#D83B01]/40 text-[#D83B01]'
+                                        : hasHttpOnly
+                                          ? 'bg-[#EBF5FF] border-[#0078D4]/40 text-[#0078D4]'
                                           : 'bg-[#EDF2F7] border-[#CBD5E1] text-[#5C6A79]'
                                     }`}
                                   >
-                                    {isBoundLive
-                                      ? 'Listening'
-                                      : isUnavailable
-                                        ? 'Host Plugin Missing'
+                                    {hasNativeRtsp
+                                      ? rtspEgress?.backend === 'mediamtx-ffmpeg'
+                                        ? 'RTSP + HTTP Live'
+                                        : 'GstRtsp Live'
+                                      : hasHttpOnly
+                                        ? 'HTTP MJPEG Live'
                                         : isPipelineRunning
                                           ? 'Starting...'
                                           : 'Idle'}
@@ -1353,15 +1457,85 @@ export const NodeEditorView: React.FC<NodeEditorViewProps> = ({
                                   </div>
                                 </div>
 
+                                {/* 1. Ngrok-Compatible HTTP MJPEG Stream (Port 3000) */}
+                                {httpMjpegUrl && (
+                                  <div className="bg-[#EBF5FF]/50 border border-[#0078D4]/30 rounded p-2 space-y-1.5">
+                                    <div className="flex items-center justify-between gap-1">
+                                      <span className="text-[10px] font-mono font-semibold text-[#0078D4]">
+                                        HTTP STREAM (NGROK PORT 3000 READY)
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          void navigator.clipboard.writeText(httpMjpegUrl);
+                                          setCopiedHttp(true);
+                                          setTimeout(() => setCopiedHttp(false), 1500);
+                                        }}
+                                        className="text-[10px] font-mono text-[#0078D4] hover:underline flex items-center gap-1"
+                                      >
+                                        {copiedHttp ? (
+                                          <>
+                                            <Check className="w-3 h-3" />
+                                            <span>Copied</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Copy className="w-3 h-3" />
+                                            <span>Copy HTTP</span>
+                                          </>
+                                        )}
+                                      </button>
+                                    </div>
+                                    <div className="font-mono text-[10px] text-[#0F1115] break-all select-all line-clamp-2">
+                                      {httpMjpegUrl}
+                                    </div>
+                                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                                      <button
+                                        type="button"
+                                        disabled={!isPipelineRunning}
+                                        onClick={() => {
+                                          setPreviewFailed(false);
+                                          setShowLivePreview((v) => !v);
+                                        }}
+                                        className="h-6 px-2 bg-[#FFFFFF] hover:bg-[#EDF2F7] disabled:opacity-50 border border-[#CBD5E1] rounded text-[10.5px] font-medium text-[#0F1115] flex items-center gap-1"
+                                      >
+                                        <Eye className="w-3 h-3 text-[#0078D4]" />
+                                        <span>{showLivePreview ? 'Hide Preview' : 'Live Preview'}</span>
+                                      </button>
+                                      <span className="text-[9.5px] font-mono text-[#5C6A79]">
+                                        Works in VLC / ffplay / Browser
+                                      </span>
+                                    </div>
+                                    {showLivePreview && isPipelineRunning && activeMjpegPath && (
+                                      <div className="pt-1">
+                                        {previewFailed ? (
+                                          <div className="p-2 bg-[#FFFFFF] border border-[#CBD5E1] rounded text-[10px] font-mono text-[#5C6A79]">
+                                            Waiting for pipeline frames...
+                                          </div>
+                                        ) : (
+                                          <img
+                                            src={activeMjpegPath}
+                                            alt="Live CUDA pipeline egress stream"
+                                            referrerPolicy="no-referrer"
+                                            onError={() => setPreviewFailed(true)}
+                                            className="w-full rounded border border-[#CBD5E1] bg-[#0F1115]"
+                                          />
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+
+                                {/* 2. Native RTSP Server Endpoint (Port 8554) */}
                                 <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded p-2 space-y-1.5">
                                   <div className="flex items-center justify-between gap-1">
                                     <span className="text-[10px] font-mono text-[#5C6A79]">
-                                      CLIENT PLAYBACK URL
+                                      {publicRtspUrl ? 'PUBLIC NGROK TCP RTSP URL' : 'RTSP PLAYBACK URL'}
                                     </span>
                                     <button
                                       type="button"
                                       onClick={() => {
-                                        void navigator.clipboard.writeText(fullRtspUrl);
+                                        void navigator.clipboard.writeText(effectiveRtspUrl);
                                         setCopiedRtsp(true);
                                         setTimeout(() => setCopiedRtsp(false), 1500);
                                       }}
@@ -1375,36 +1549,33 @@ export const NodeEditorView: React.FC<NodeEditorViewProps> = ({
                                       ) : (
                                         <>
                                           <Copy className="w-3 h-3" />
-                                          <span>Copy URL</span>
+                                          <span>Copy RTSP</span>
                                         </>
                                       )}
                                     </button>
                                   </div>
                                   <div className="font-mono text-[10.5px] text-[#0F1115] break-all select-all">
-                                    {fullRtspUrl}
+                                    {effectiveRtspUrl}
                                   </div>
                                   <div className="text-[10px] font-mono text-[#5C6A79] break-all">
-                                    CLI: ffplay -rtsp_transport tcp {fullRtspUrl}
+                                    CLI: ffplay -rtsp_transport tcp {effectiveRtspUrl}
                                   </div>
                                   {liveMatchesWs && rtspEgress?.message ? (
                                     <div
                                       className={`text-[10px] font-mono leading-snug ${
-                                        isBoundLive ? 'text-[#107C41]' : 'text-[#D83B01]'
+                                        hasNativeRtsp ? 'text-[#107C41]' : 'text-[#D83B01]'
                                       }`}
                                     >
                                       {rtspEgress.message}
                                     </div>
-                                  ) : !worker?.capabilities.deepstream ? (
-                                    <div className="text-[10px] font-mono text-[#D83B01] leading-snug">
-                                      Requires GstRtspServer-1.0 / DeepStream on the GPU host + TCP
-                                      port {rtspPort} reachable from your RTSP client (VLC /
-                                      ffplay).
-                                    </div>
                                   ) : (
                                     <div className="text-[10px] font-mono text-[#5C6A79] leading-snug">
-                                      Click Run Pipeline to bind GstRtspServer on {bindHost}:
-                                      {rtspPort}
-                                      {mountPath}.
+                                      Click Run Pipeline to start live HTTP MJPEG (port 3000) and bind RTSP on {bindHost}:{rtspPort}{mountPath}.
+                                    </div>
+                                  )}
+                                  {isNgrokHost && !publicRtspUrl && (
+                                    <div className="text-[9.5px] font-mono text-[#5C6A79] leading-snug border-t border-[#E2E8F0] pt-1">
+                                      Note: .ngrok-free.dev proxies HTTP (port 3000) only. For external rtsp:// playback from Colab, open a TCP tunnel (ngrok tcp {rtspPort}) or use the HTTP Stream URL above.
                                     </div>
                                   )}
                                 </div>
@@ -1424,6 +1595,25 @@ export const NodeEditorView: React.FC<NodeEditorViewProps> = ({
                                 updateSelectedNodeParam('brokerTopic', e.target.value)
                               }
                               onBlur={() => persistGraph(nodes, edges)}
+                              className="w-full h-8 px-2.5 bg-[#EDF2F7] border border-[#CBD5E1] rounded-md font-mono text-[11.5px] text-[#0F1115] focus:outline-none focus:bg-[#FFFFFF] focus:border-[#0078D4]"
+                            />
+                          </div>
+                        )}
+
+                        {(selectedNode.data.params.webhookUrl !== undefined ||
+                          selectedNode.data.templateId === 'lib-sink-webhook') && (
+                          <div>
+                            <label className="block text-[11px] font-medium text-[#5C6A79] mb-1">
+                              Webhook Endpoint URL
+                            </label>
+                            <input
+                              type="text"
+                              value={selectedNode.data.params.webhookUrl ?? ''}
+                              onChange={(e) =>
+                                updateSelectedNodeParam('webhookUrl', e.target.value)
+                              }
+                              onBlur={() => persistGraph(nodes, edges)}
+                              placeholder="https://example.com/webhook"
                               className="w-full h-8 px-2.5 bg-[#EDF2F7] border border-[#CBD5E1] rounded-md font-mono text-[11.5px] text-[#0F1115] focus:outline-none focus:bg-[#FFFFFF] focus:border-[#0078D4]"
                             />
                           </div>
@@ -1484,7 +1674,11 @@ export const NodeEditorView: React.FC<NodeEditorViewProps> = ({
                           <button
                             type="button"
                             onClick={() => {
-                              setCudaCode(selectedNode.data.cudaCode || DEFAULT_CU_TEMPLATE);
+                              setCudaCode(
+                                selectedNode.data.cudaCode ||
+                                  getDefaultCudaCodeForTemplate(selectedNode.data.templateId) ||
+                                  DEFAULT_CU_TEMPLATE,
+                              );
                               setCudaCompileResult(null);
                               setCudaModalOpen(true);
                             }}
@@ -1494,6 +1688,47 @@ export const NodeEditorView: React.FC<NodeEditorViewProps> = ({
                             <span>Edit &amp; Compile .cu Kernel</span>
                           </button>
                         )}
+
+                        {(() => {
+                          const selDbg = nodeDebug?.nodes?.[selectedNode.id];
+                          if (!isPipelineRunning && !selDbg) return null;
+                          return (
+                            <div className="bg-[#FFFFFF] border border-[#CBD5E1] rounded-md p-2.5 space-y-2">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] font-semibold text-[#0F1115] flex items-center gap-1.5">
+                                  <Eye className="w-3.5 h-3.5 text-[#0078D4]" />
+                                  <span>Live Node Output</span>
+                                </span>
+                                {selDbg ? (
+                                  <span className="text-[10px] font-mono tabular-nums text-[#107C41]">
+                                    {selDbg.execMs.toFixed(2)} ms
+                                  </span>
+                                ) : (
+                                  <span className="text-[10px] font-mono text-[#5C6A79]">
+                                    waiting...
+                                  </span>
+                                )}
+                              </div>
+                              {selDbg?.summary && (
+                                <div className="text-[10.5px] font-mono text-[#0078D4] bg-[#EBF5FF]/60 border border-[#0078D4]/20 rounded px-2 py-1">
+                                  {selDbg.summary}
+                                </div>
+                              )}
+                              {selDbg?.jpegBase64 && (
+                                <img
+                                  src={`data:image/jpeg;base64,${selDbg.jpegBase64}`}
+                                  alt={`${selectedNode.data.label} debug frame`}
+                                  className="w-full rounded border border-[#CBD5E1] bg-[#0F1115]"
+                                />
+                              )}
+                              {selDbg?.json && (
+                                <pre className="text-[9.5px] font-mono text-[#0F1115] bg-[#F8FAFC] border border-[#E2E8F0] rounded p-2 max-h-40 overflow-auto whitespace-pre-wrap break-all">
+                                  {JSON.stringify(selDbg.json, null, 2)}
+                                </pre>
+                              )}
+                            </div>
+                          );
+                        })()}
 
                         <button
                           type="button"

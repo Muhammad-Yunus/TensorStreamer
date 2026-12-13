@@ -7,6 +7,8 @@ DeepStream (GStreamer / pyds), ONNX, and Nsight Systems (nsys) when installed on
 Reports truthful host capabilities and compiler/runtime errors when GPU tooling is absent.
 """
 
+import atexit
+import base64
 import csv
 import io
 import json
@@ -22,6 +24,10 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+WORKER_DIR = str(Path(__file__).resolve().parent)
+if WORKER_DIR not in sys.path:
+    sys.path.insert(0, WORKER_DIR)
 
 stdout_lock = threading.Lock()
 
@@ -313,7 +319,47 @@ class WorkerRuntime:
         self.rtsp_server: Any = None
         self.rtsp_loop: Any = None
         self.rtsp_thread: Optional[threading.Thread] = None
+        self.rtsp_appsrc: Any = None
+        self.rtsp_appsrc_lock = threading.Lock()
+        self.rtsp_pts = 0
+        self.runner: Any = None
+        self.mediamtx_proc: Optional[subprocess.Popen[bytes]] = None
+        self.ffmpeg_rtsp_proc: Optional[subprocess.Popen[bytes]] = None
+        self.mediamtx_tmpdir: Optional[str] = None
         self.active_rtsp_config: Optional[Dict[str, Any]] = None
+        atexit.register(self._cleanup_rtsp_processes)
+
+    @staticmethod
+    def _find_mediamtx() -> Optional[str]:
+        found = shutil.which("mediamtx")
+        if found:
+            return found
+        for candidate in ("/usr/local/bin/mediamtx", "/usr/bin/mediamtx", "/content/bin/mediamtx", "/tmp/mediamtx"):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        return None
+
+    def _cleanup_rtsp_processes(self) -> None:
+        for attr in ("ffmpeg_rtsp_proc", "mediamtx_proc"):
+            proc = getattr(self, attr, None)
+            if proc is not None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                setattr(self, attr, None)
+        if self.mediamtx_tmpdir:
+            shutil.rmtree(self.mediamtx_tmpdir, ignore_errors=True)
+            self.mediamtx_tmpdir = None
 
     @staticmethod
     def _detect_host_ip() -> str:
@@ -336,21 +382,34 @@ class WorkerRuntime:
         return "127.0.0.1"
 
     def _start_rtsp_egress(self, ws_id: str, rtsp_node: Dict[str, Any]) -> None:
+        self._cleanup_rtsp_processes()
+        with self.rtsp_appsrc_lock:
+            self.rtsp_appsrc = None
+            self.rtsp_pts = 0
         ndata = rtsp_node.get("data", {})
         params = ndata.get("params") or {}
-        bind_host = str(params.get("rtspBindHost") or "0.0.0.0").strip() or "0.0.0.0"
+        raw_bind = str(params.get("rtspBindHost") or "0.0.0.0").strip() or "0.0.0.0"
+        bind_host = raw_bind if re.match(r"^[0-9a-zA-Z.:_-]+$", raw_bind) else "0.0.0.0"
         try:
             port = int(params.get("rtspPort") or 8554)
+            if port < 1024 or port > 65535:
+                port = 8554
         except Exception:
             port = 8554
-        mount_path = str(params.get("rtspMountPath") or "/tensorstreamer/live").strip() or "/tensorstreamer/live"
-        if not mount_path.startswith("/"):
-            mount_path = f"/{mount_path}"
+        raw_mount = str(params.get("rtspMountPath") or "/tensorstreamer/live").strip() or "/tensorstreamer/live"
+        if not raw_mount.startswith("/"):
+            raw_mount = f"/{raw_mount}"
+        mount_path = raw_mount if re.match(r"^/[a-zA-Z0-9/_-]+$", raw_mount) else "/tensorstreamer/live"
         codec = str(params.get("codec") or "H.264")
         bitrate = str(params.get("bitrate") or "6 Mbps")
         display_host = self._detect_host_ip() if bind_host in ("0.0.0.0", "::", "") else bind_host
         rtsp_url = f"rtsp://{display_host}:{port}{mount_path}"
-        client_cmd = f"ffplay -rtsp_transport tcp {rtsp_url}"
+
+        pub_host = os.environ.get("PUBLIC_RTSP_HOST", "").strip()
+        pub_port = os.environ.get("PUBLIC_RTSP_PORT", "").strip()
+        public_rtsp_url = f"rtsp://{pub_host}:{pub_port}{mount_path}" if (pub_host and pub_port) else None
+        http_mjpeg_path = f"/api/workspaces/{ws_id}/egress.mjpeg"
+        client_cmd = f"ffplay -rtsp_transport tcp {public_rtsp_url or rtsp_url}"
 
         base_info: Dict[str, Any] = {
             "workspaceId": ws_id,
@@ -358,12 +417,121 @@ class WorkerRuntime:
             "port": port,
             "mountPath": mount_path,
             "rtspUrl": rtsp_url,
+            "publicRtspUrl": public_rtsp_url,
+            "httpMjpegPath": http_mjpeg_path,
             "codec": codec,
             "bitrate": bitrate,
             "clientCommand": client_cmd,
         }
         self.active_rtsp_config = base_info
 
+        # Prefer MediaMTX + FFmpeg piping real processed pipeline frames from stdin
+        rtsp_err = ""
+        mediamtx_bin = self._find_mediamtx()
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if mediamtx_bin and ffmpeg_bin:
+            try:
+                tmpdir = tempfile.mkdtemp(prefix="tv_mediamtx_")
+                self.mediamtx_tmpdir = tmpdir
+                listen_addr = f":{port}" if bind_host in ("0.0.0.0", "::", "") else f"{bind_host}:{port}"
+                cfg_path = Path(tmpdir) / "mediamtx.yml"
+                cfg_path.write_text(
+                    f"logLevel: warn\nrtsp: yes\nrtspAddress: {listen_addr}\nprotocols: [tcp, udp]\nhls: no\nwebrtc: no\nsrt: no\npaths:\n  all_others:\n",
+                    encoding="utf-8",
+                )
+                mtx = subprocess.Popen(
+                    [mediamtx_bin, str(cfg_path)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                self.mediamtx_proc = mtx
+
+                bound_ok = False
+                for _ in range(20):
+                    if mtx.poll() is not None:
+                        break
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                            bound_ok = True
+                            break
+                    except OSError:
+                        time.sleep(0.1)
+
+                if not bound_ok:
+                    raise RuntimeError(f"mediamtx failed to bind TCP port {port}")
+
+                kbps_match = re.search(r"(\d+)", bitrate)
+                kbps = int(kbps_match.group(1)) * (1000 if "mbps" in bitrate.lower() else 1) if kbps_match else 2000
+                kbps = max(400, min(kbps, 8000))
+                vcodec = "libx265" if "265" in codec else "libx264"
+                local_push_url = f"rtsp://127.0.0.1:{port}{mount_path}"
+                ff_proc = subprocess.Popen(
+                    [
+                        ffmpeg_bin,
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "rawvideo",
+                        "-pix_fmt",
+                        "bgr24",
+                        "-s",
+                        "640x360",
+                        "-r",
+                        "10",
+                        "-i",
+                        "pipe:0",
+                        "-an",
+                        "-c:v",
+                        vcodec,
+                        "-preset",
+                        "ultrafast",
+                        "-tune",
+                        "zerolatency",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-b:v",
+                        f"{kbps}k",
+                        "-g",
+                        "20",
+                        "-f",
+                        "rtsp",
+                        "-rtsp_transport",
+                        "tcp",
+                        local_push_url,
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                self.ffmpeg_rtsp_proc = ff_proc
+                emit_log(
+                    "INFO",
+                    "DeepStream",
+                    f"MediaMTX + FFmpeg RTSP server streaming real pipeline video on {bind_host}:{port}{mount_path}"
+                    + (f" (public ngrok TCP: {public_rtsp_url})" if public_rtsp_url else ""),
+                )
+                emit(
+                    "RTSP_EGRESS_STATUS",
+                    {
+                        **base_info,
+                        "active": True,
+                        "backend": "mediamtx-ffmpeg",
+                        "message": (
+                            f"MediaMTX + FFmpeg bound on {bind_host}:{port}{mount_path} (live upstream video). "
+                            + (
+                                f"Public ngrok TCP URL: {public_rtsp_url}"
+                                if public_rtsp_url
+                                else "Over HTTP ngrok, use the HTTP MJPEG Stream URL on port 3000 (or open ngrok tcp 8554)."
+                            )
+                        ),
+                    },
+                )
+                return
+            except Exception as mtx_exc:
+                self._cleanup_rtsp_processes()
+                rtsp_err = f"mediamtx failed: {mtx_exc}"
+
+        # Secondary: GstRtspServer using appsrc fed directly by upstream pipeline frames
         try:
             import gi  # type: ignore
 
@@ -378,14 +546,16 @@ class WorkerRuntime:
             enc_pipeline = ""
             if Gst.ElementFactory.find("nvv4l2h264enc") and Gst.ElementFactory.find("nvvidconv"):
                 enc_pipeline = (
-                    f"( videotestsrc is-live=true pattern=ball ! video/x-raw,width=1280,height=720,framerate=30/1 "
-                    f"! nvvidconv ! video/x-raw(memory:NVMM),format=NV12 "
+                    f"( appsrc name=tvsrc is-live=true block=false format=time "
+                    f"caps=video/x-raw,format=RGB,width=640,height=360,framerate=10/1 "
+                    f"! videoconvert ! nvvidconv ! video/x-raw(memory:NVMM),format=NV12 "
                     f"! nvv4l2h264enc bitrate={kbps * 1000} insert-sps-pps=true ! rtph264pay name=pay0 pt=96 config-interval=1 )"
                 )
             elif Gst.ElementFactory.find("x264enc"):
                 enc_pipeline = (
-                    f"( videotestsrc is-live=true pattern=ball ! video/x-raw,width=1280,height=720,framerate=30/1 "
-                    f"! videoconvert ! x264enc tune=zerolatency speed-preset=ultrafast bitrate={kbps} key-int-max=30 "
+                    f"( appsrc name=tvsrc is-live=true block=false format=time "
+                    f"caps=video/x-raw,format=RGB,width=640,height=360,framerate=10/1 "
+                    f"! videoconvert ! x264enc tune=zerolatency speed-preset=ultrafast bitrate={kbps} key-int-max=20 "
                     f"! rtph264pay name=pay0 pt=96 config-interval=1 )"
                 )
 
@@ -399,6 +569,16 @@ class WorkerRuntime:
             factory = GstRtspServer.RTSPMediaFactory()
             factory.set_launch(enc_pipeline)
             factory.set_shared(True)
+
+            def _on_media_configure(_factory: Any, media: Any) -> None:
+                elem = media.get_element()
+                src_el = elem.get_by_name("tvsrc") if elem is not None else None
+                if src_el is not None:
+                    with self.rtsp_appsrc_lock:
+                        self.rtsp_appsrc = src_el
+                        self.rtsp_pts = 0
+
+            factory.connect("media-configure", _on_media_configure)
             mounts.add_factory(mount_path, factory)
             attach_id = server.attach(None)
             if attach_id == 0:
@@ -410,31 +590,37 @@ class WorkerRuntime:
             self.rtsp_thread = threading.Thread(target=loop.run, daemon=True)
             self.rtsp_thread.start()
 
-            emit_log("INFO", "DeepStream", f"GstRtspServer listening at {rtsp_url} (bind {bind_host}:{port})")
+            emit_log("INFO", "DeepStream", f"GstRtspServer (appsrc live) listening at {rtsp_url} (bind {bind_host}:{port})")
             emit(
                 "RTSP_EGRESS_STATUS",
                 {
                     **base_info,
                     "active": True,
                     "backend": "gst-rtsp-server",
-                    "message": f"GstRtspServer bound on {bind_host}:{port}{mount_path}. Connect with VLC or ffplay.",
+                    "message": f"GstRtspServer bound on {bind_host}:{port}{mount_path} (appsrc live upstream frames).",
                 },
             )
+            return
         except Exception as exc:
-            emit_log(
-                "WARN",
-                "DeepStream",
-                f"RTSP Egress Sink target {rtsp_url} NOT bound: {exc} (GstRtspServer-1.0 / DeepStream missing on host)",
-            )
-            emit(
-                "RTSP_EGRESS_STATUS",
-                {
-                    **base_info,
-                    "active": False,
-                    "backend": "unavailable",
-                    "message": f"Port {port} not bound — GstRtspServer-1.0 / DeepStream unavailable on host ({exc}).",
-                },
-            )
+            rtsp_err = f"{rtsp_err}; GstRtspServer: {exc}".strip("; ")
+
+        emit_log(
+            "WARN",
+            "DeepStream",
+            f"Native RTSP port {port} unbound ({rtsp_err}). Streaming live frames over Express HTTP MJPEG ({http_mjpeg_path}).",
+        )
+        emit(
+            "RTSP_EGRESS_STATUS",
+            {
+                **base_info,
+                "active": True,
+                "backend": "mjpeg-http",
+                "message": (
+                    f"RTSP port {port} unbound (GstRtspServer/mediamtx absent). "
+                    f"Live pipeline frames are streaming over HTTP MJPEG on port 3000 (ngrok-compatible)."
+                ),
+            },
+        )
 
     def register(self) -> None:
         gpu = self.probe["gpu"]
@@ -731,6 +917,21 @@ class WorkerRuntime:
             "/usr/src/tensorrt/bin/trtexec" if os.path.exists("/usr/src/tensorrt/bin/trtexec") else None
         )
 
+        # Parse dynamic shape specs like "1x3x640x640 (opt) | 8x3x640x640 (max)"
+        shape_specs = re.findall(r"(\d+x\d+x\d+x\d+)", dynamic_shapes)
+        onnx_input_name = "images"
+        has_dynamic_dims = False
+        try:
+            import onnx  # type: ignore
+
+            om = onnx.load(onnx_path)
+            if om.graph.input:
+                onnx_input_name = om.graph.input[0].name or "images"
+                tshape = om.graph.input[0].type.tensor_type.shape
+                has_dynamic_dims = any(d.dim_param or d.dim_value <= 0 for d in tshape.dim)
+        except Exception:
+            pass
+
         if trtexec_bin:
             cmd = [
                 trtexec_bin,
@@ -742,6 +943,15 @@ class WorkerRuntime:
                 cmd.append("--fp16")
             elif precision == "INT8":
                 cmd.append("--int8")
+            if has_dynamic_dims and shape_specs:
+                min_s = shape_specs[0]
+                opt_s = shape_specs[len(shape_specs) // 2]
+                max_s = shape_specs[-1]
+                cmd += [
+                    f"--minShapes={onnx_input_name}:{min_s}",
+                    f"--optShapes={onnx_input_name}:{opt_s}",
+                    f"--maxShapes={onnx_input_name}:{max_s}",
+                ]
 
             emit("BUILD_TRT_PROGRESS", {"modelId": model_id, "progress": 10, "line": f"Running: {' '.join(cmd)}", "done": False, "engineName": Path(engine_path).name})
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -812,6 +1022,20 @@ class WorkerRuntime:
                 config.set_flag(trt.BuilderFlag.FP16)
             elif precision == "INT8" and builder.platform_has_fast_int8:
                 config.set_flag(trt.BuilderFlag.INT8)
+                emit_log("WARN", "TensorRT", "INT8 enabled without external calibration cache; TensorRT will require explicit QDQ nodes or calibration scales.")
+
+            # Add Optimization Profile if network has dynamic dimensions
+            if network.num_inputs > 0:
+                inp0 = network.get_input(0)
+                if any(d < 0 for d in inp0.shape):
+                    profile = builder.create_optimization_profile()
+                    parsed_tuples = [tuple(int(v) for v in s.split("x")) for s in shape_specs] or [(1, 3, 640, 640)]
+                    min_t = parsed_tuples[0]
+                    opt_t = parsed_tuples[len(parsed_tuples) // 2]
+                    max_t = parsed_tuples[-1]
+                    profile.set_shape(inp0.name, min_t, opt_t, max_t)
+                    config.add_optimization_profile(profile)
+
             emit(
                 "BUILD_TRT_PROGRESS",
                 {
@@ -861,6 +1085,7 @@ class WorkerRuntime:
         ws_id = str(payload.get("workspaceId", ""))
         slug = str(payload.get("slug", "pipeline"))
         graph = payload.get("graph", {})
+        exec_order = payload.get("executionOrder") or []
         nodes = graph.get("nodes", [])
         caps = self.probe["capabilities"]
 
@@ -870,77 +1095,23 @@ class WorkerRuntime:
             emit("PIPELINE_STATUS", {"workspaceId": ws_id, "running": False, "error": err})
             return
 
-        has_ds = any(n.get("data", {}).get("category") == "deepstream" for n in nodes)
-        trt_nodes = [n for n in nodes if n.get("data", {}).get("category") == "tensorrt"]
-        cuda_nodes = [n for n in nodes if n.get("data", {}).get("category") == "cuda"]
-
         self.running_workspace_id = ws_id
         self.stop_event.clear()
 
         def run_loop() -> None:
+            runner = None
             try:
-                if has_ds and caps["deepstream"]:
-                    import gi  # type: ignore
+                from pipeline_runner import TopologicalPipelineRunner, encode_rgb_jpeg  # type: ignore
 
-                    gi.require_version("Gst", "1.0")
-                    from gi.repository import Gst  # type: ignore
-
-                    Gst.init(None)
-                    mux = Gst.ElementFactory.make("nvstreammux", "tv-mux")
-                    if mux is not None:
-                        emit_log("INFO", "DeepStream", f"Created GStreamer nvstreammux element for {slug}")
-                    else:
-                        emit_log("WARN", "DeepStream", "GStreamer initialized but nvstreammux factory returned None")
-
-                # Check if a TensorRT node references an actual compiled .engine file
-                trt_context = None
-                trt_buffers: List[Any] = []
-                engine_file = next(
-                    (
-                        str(n.get("data", {}).get("params", {}).get("modelPath", "")).strip()
-                        for n in trt_nodes
-                        if str(n.get("data", {}).get("params", {}).get("modelPath", "")).strip().endswith(".engine")
-                    ),
-                    "",
-                )
-
-                import cupy as cp  # type: ignore
-
-                stream = cp.cuda.Stream(non_blocking=True)
-
-                if engine_file and os.path.exists(engine_file) and caps["tensorrt"]:
-                    import tensorrt as trt  # type: ignore
-
-                    trt_logger = trt.Logger(trt.Logger.WARNING)
-                    runtime = trt.Runtime(trt_logger)
-                    with open(engine_file, "rb") as ef:
-                        engine = runtime.deserialize_cuda_engine(ef.read())
-                    if engine is not None:
-                        trt_context = engine.create_execution_context()
-                        for idx in range(engine.num_io_tensors):
-                            t_name = engine.get_tensor_name(idx)
-                            shape = tuple(max(1, d) for d in engine.get_tensor_shape(t_name))
-                            np_dtype = trt.nptype(engine.get_tensor_dtype(t_name))
-                            buf = cp.zeros(shape, dtype=np_dtype)
-                            trt_buffers.append(buf)
-                            trt_context.set_tensor_address(t_name, buf.data.ptr)
-                        emit_log(
-                            "INFO",
-                            "TensorRT",
-                            f"Loaded engine {Path(engine_file).name} ({engine.num_io_tensors} IO tensors)",
-                        )
-
-                # Compile custom CUDA kernel if present on a CUDA node
-                compiled_kernel = None
-                for cn in cuda_nodes:
-                    code = str(cn.get("data", {}).get("cudaCode") or "").strip()
-                    if code:
-                        m_fn = re.search(r"__global__\s+void\s+([a-zA-Z_][a-zA-Z0-9_]*)", code)
-                        if m_fn:
-                            mod = cp.RawModule(code=code, backend="nvrtc")
-                            compiled_kernel = mod.get_function(m_fn.group(1))
-                            emit_log("INFO", "CUDA", f"Compiled NVRTC kernel '{m_fn.group(1)}' for execution")
-                            break
+                try:
+                    import cv2  # type: ignore
+                except Exception:
+                    cv2 = None  # type: ignore
+                try:
+                    from PIL import Image, ImageDraw  # type: ignore
+                except Exception:
+                    Image = None  # type: ignore
+                    ImageDraw = None  # type: ignore
 
                 rtsp_node = next(
                     (
@@ -957,50 +1128,126 @@ class WorkerRuntime:
                 if rtsp_node is not None:
                     self._start_rtsp_egress(ws_id, rtsp_node)
 
-                batch_size = 1
-                if nodes:
-                    first_bs = nodes[0].get("data", {}).get("params", {}).get("batchSize")
-                    if isinstance(first_bs, (int, float)) and first_bs >= 1:
-                        batch_size = int(first_bs)
+                gpu_name = str(self.probe["gpu"].get("gpuModel") or "CUDA GPU")
 
-                d_in = cp.zeros((batch_size, 3, 640, 640), dtype=cp.float16)
-                d_out = cp.zeros((batch_size, 3, 640, 640), dtype=cp.float16)
-                ptr_hex = hex(trt_buffers[0].data.ptr if trt_buffers else d_in.data.ptr)
-                emit_log("INFO", "CUDA", f"Allocated async CUDA stream on {self.probe['gpu']['gpuModel']} (ptr={ptr_hex})")
+                def on_egress_rgb(rgb_np: Any, frame_seq: int, dt_ms: float, fps: float, ptr_hex: str) -> None:
+                    annotated_rgb = rgb_np.copy()
+                    hud_line = f"TensorStreamer | {slug} | {gpu_name} | #{frame_seq} | {dt_ms:.2f}ms ({fps:.1f} FPS)"
+                    if cv2 is not None:
+                        cv2.rectangle(annotated_rgb, (0, 0), (640, 22), (15, 17, 21), -1)
+                        cv2.putText(annotated_rgb, hud_line, (8, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (147, 197, 253), 1, cv2.LINE_AA)
+                    elif Image is not None and ImageDraw is not None:
+                        pil_img = Image.fromarray(annotated_rgb, mode="RGB")
+                        draw = ImageDraw.Draw(pil_img)
+                        draw.rectangle([0, 0, 640, 22], fill=(15, 17, 21))
+                        draw.text((8, 5), hud_line, fill=(147, 197, 253))
+                        import numpy as _np
+                        annotated_rgb = _np.asarray(pil_img)
+
+                    jpg_bytes = encode_rgb_jpeg(annotated_rgb, max_width=640, quality=80)
+                    if jpg_bytes is not None:
+                        emit(
+                            "EGRESS_FRAME",
+                            {
+                                "workspaceId": ws_id,
+                                "frameSeq": frame_seq,
+                                "jpegBase64": base64.b64encode(jpg_bytes).decode("ascii"),
+                            },
+                        )
+
+                    if self.ffmpeg_rtsp_proc is not None:
+                        try:
+                            if self.ffmpeg_rtsp_proc.poll() is None and self.ffmpeg_rtsp_proc.stdin:
+                                bgr_np = cv2.cvtColor(annotated_rgb, cv2.COLOR_RGB2BGR) if cv2 is not None else annotated_rgb[:, :, ::-1]
+                                self.ffmpeg_rtsp_proc.stdin.write(bgr_np.tobytes())
+                                self.ffmpeg_rtsp_proc.stdin.flush()
+                        except Exception:
+                            pass
+
+                    with self.rtsp_appsrc_lock:
+                        appsrc = self.rtsp_appsrc
+                        if appsrc is not None:
+                            try:
+                                from gi.repository import Gst  # type: ignore
+
+                                raw_bytes = annotated_rgb.tobytes()
+                                gbuf = Gst.Buffer.new_wrapped(raw_bytes)
+                                gbuf.pts = self.rtsp_pts
+                                gbuf.duration = int(1e8)
+                                self.rtsp_pts += int(1e8)
+                                appsrc.emit("push-buffer", gbuf)
+                            except Exception:
+                                pass
+
+                runner = TopologicalPipelineRunner(
+                    ws_id=ws_id,
+                    slug=slug,
+                    graph=graph,
+                    execution_order=[str(x) for x in exec_order],
+                    capabilities=caps,
+                    gpu_model=gpu_name,
+                    emit_fn=emit,
+                    log_fn=emit_log,
+                    on_egress_rgb=on_egress_rgb,
+                )
+                self.runner = runner
+                emit_log(
+                    "INFO",
+                    "CUDA",
+                    f"Started topological DAG runner ({len(runner.ordered_ids)} nodes) on {gpu_name}",
+                )
+
+                frame_seq = 0
+                last_stats_ts = 0.0
+                last_debug_ts = 0.0
 
                 while not self.stop_event.is_set():
-                    t0 = time.perf_counter()
-                    with stream:
-                        if trt_context is not None:
-                            trt_context.execute_async_v3(stream.ptr)
-                        elif compiled_kernel is not None:
-                            total = d_in.size
-                            threads = 256
-                            blocks = (total + threads - 1) // threads
-                            compiled_kernel((blocks,), (threads,), (d_in, d_out, 640 * 3, batch_size * 640))
-                        else:
-                            _ = cp.sum(d_in)
-                    stream.synchronize()
-                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    frame_seq += 1
+                    now = time.monotonic()
+                    emit_debug = (now - last_debug_ts) >= 0.65
+                    dt_ms, ptr_hex, debug_nodes = runner.step(frame_seq, emit_debug=emit_debug)
+
                     self.running_latency = round(max(0.01, dt_ms), 3)
-                    self.running_fps = round((1000.0 * batch_size) / max(dt_ms, 0.01), 1)
-                    emit(
-                        "PIPELINE_STATS",
-                        {
-                            "workspaceId": ws_id,
-                            "running": True,
-                            "latencyMs": self.running_latency,
-                            "fps": self.running_fps,
-                            "devicePtr": ptr_hex,
-                        },
-                    )
-                    time.sleep(0.5)
+                    self.running_fps = round(1000.0 / max(dt_ms, 0.01), 1)
+
+                    if now - last_stats_ts >= 0.5:
+                        last_stats_ts = now
+                        emit(
+                            "PIPELINE_STATS",
+                            {
+                                "workspaceId": ws_id,
+                                "running": True,
+                                "latencyMs": self.running_latency,
+                                "fps": self.running_fps,
+                                "devicePtr": ptr_hex,
+                            },
+                        )
+
+                    if emit_debug and debug_nodes:
+                        last_debug_ts = now
+                        emit(
+                            "NODE_DEBUG_SNAPSHOT",
+                            {
+                                "workspaceId": ws_id,
+                                "frameSeq": frame_seq,
+                                "nodes": debug_nodes,
+                            },
+                        )
+
+                    time.sleep(0.09)
             except Exception as exc:
                 emit_log("ERROR", "Python Worker", f"Pipeline execution failed: {exc}")
                 emit("PIPELINE_STATUS", {"workspaceId": ws_id, "running": False, "error": str(exc)})
                 self.running_workspace_id = None
                 self.running_fps = None
                 self.running_latency = None
+            finally:
+                if runner is not None:
+                    try:
+                        runner.close()
+                    except Exception:
+                        pass
+                    self.runner = None
 
         self.exec_thread = threading.Thread(target=run_loop, daemon=True)
         self.exec_thread.start()
@@ -1008,6 +1255,8 @@ class WorkerRuntime:
 
     def stop_pipeline(self) -> None:
         self.stop_event.set()
+        with self.rtsp_appsrc_lock:
+            self.rtsp_appsrc = None
         if self.rtsp_loop is not None:
             try:
                 self.rtsp_loop.quit()
@@ -1015,6 +1264,9 @@ class WorkerRuntime:
                 pass
             self.rtsp_loop = None
         self.rtsp_server = None
+        if self.exec_thread and self.exec_thread.is_alive():
+            self.exec_thread.join(timeout=2.0)
+        self._cleanup_rtsp_processes()
         if self.active_rtsp_config is not None:
             emit(
                 "RTSP_EGRESS_STATUS",
@@ -1022,12 +1274,10 @@ class WorkerRuntime:
                     **self.active_rtsp_config,
                     "active": False,
                     "backend": "idle",
-                    "message": "Pipeline stopped; RTSP egress socket closed.",
+                    "message": "Pipeline stopped; egress closed.",
                 },
             )
             self.active_rtsp_config = None
-        if self.exec_thread and self.exec_thread.is_alive():
-            self.exec_thread.join(timeout=1.5)
         ws_id = self.running_workspace_id
         self.running_workspace_id = None
         self.running_fps = None
@@ -1250,8 +1500,30 @@ class WorkerRuntime:
         if not self.probe["capabilities"]["nsight"]:
             err = "NVIDIA Nsight Systems (nsys) CLI is not installed on this host."
             emit_log("ERROR", "Nsight nsys", err)
+            emit(
+                "NSIGHT_PROFILE_PROGRESS",
+                {
+                    "workspaceId": ws_id,
+                    "stage": "error",
+                    "progress": 0,
+                    "message": err,
+                    "done": True,
+                    "error": True,
+                },
+            )
             emit("NSIGHT_PROFILE_RESULT", {"requestId": req_id, "success": False, "error": err})
             return
+
+        emit(
+            "NSIGHT_PROFILE_PROGRESS",
+            {
+                "workspaceId": ws_id,
+                "stage": "prepare",
+                "progress": 12,
+                "message": f"Preparing CUDA / TensorRT profiling workload ({len(nodes)} nodes)...",
+                "done": False,
+            },
+        )
 
         # Order nodes topologically if executionOrder is provided
         node_map = {str(n.get("id")): n for n in nodes if n.get("id")}
@@ -1271,9 +1543,11 @@ class WorkerRuntime:
         with tempfile.TemporaryDirectory() as tmpdir:
             target_py = Path(tmpdir) / "nsys_target.py"
             lines = [
-                "import re",
+                "import sys",
                 "import numpy as np",
                 "import cupy as cp",
+                f"sys.path.insert(0, {WORKER_DIR!r})",
+                "from cuda_ops import CudaKernelRegistry, grid_2d, parse_block_dim",
                 "try:",
                 "    import nvtx",
                 "    annotate = nvtx.annotate",
@@ -1285,33 +1559,25 @@ class WorkerRuntime:
                 "    '1': cp.cuda.Stream(non_blocking=True),",
                 "    '2': cp.cuda.Stream(non_blocking=True),",
                 "}",
-                "host_in = np.random.randint(0, 255, (1, 3, 640, 640), dtype=np.uint8)",
-                "d_u8 = cp.asarray(host_in)",
-                "d_cur = d_u8.astype(cp.float16) / np.float16(255.0)",
-                "d_tmp = cp.zeros_like(d_cur)",
-                # Built-in GPU kernels for realistic spatial/color/filter workload when node has no custom .cu
-                "color_kernel = cp.RawKernel(r'''",
-                "extern \"C\" __global__ void tv_nv12_to_rgb(const float* src, float* dst, int n) {",
-                "    int idx = blockDim.x * blockIdx.x + threadIdx.x;",
-                "    if (idx < n) { float v = src[idx]; dst[idx] = fminf(fmaxf(v * 1.164f - 0.0627f, 0.0f), 1.0f); }",
-                "}",
-                "''', 'tv_nv12_to_rgb')",
-                "spatial_kernel = cp.RawKernel(r'''",
-                "extern \"C\" __global__ void tv_bilateral_blur(const float* src, float* dst, int w, int h) {",
-                "    int x = blockDim.x * blockIdx.x + threadIdx.x;",
-                "    int y = blockDim.y * blockIdx.y + threadIdx.y;",
-                "    if (x >= 1 && x < w - 1 && y >= 1 && y < h - 1) {",
-                "        int p = y * w + x;",
-                "        dst[p] = 0.25f * src[p] + 0.1875f * (src[p-1] + src[p+1] + src[p-w] + src[p+w]);",
-                "    }",
-                "}",
-                "''', 'tv_bilateral_blur')",
-                "d_f32_a = d_cur.astype(cp.float32)",
-                "d_f32_b = cp.zeros_like(d_f32_a)",
-                "trt_contexts = {}",
-                # Warmup NVRTC JIT compilation before starting the profiled pipeline window
-                "color_kernel(((d_f32_a.size + 255) // 256,), (256,), (d_f32_a, d_f32_b, d_f32_a.size))",
-                "spatial_kernel((40, 40), (16, 16), (d_f32_a, d_f32_b, 640, 640))",
+                "reg = CudaKernelRegistry()",
+                "W, H = 640, 360",
+                "host_in = np.random.randint(0, 255, (H, W, 3), dtype=np.uint8)",
+                "d_rgb_a = cp.asarray(host_in)",
+                "d_rgb_b = cp.empty_like(d_rgb_a)",
+                "d_y = cp.empty((H, W), dtype=cp.uint8)",
+                "d_uv = cp.empty((H // 2, W), dtype=cp.uint8)",
+                "d_flow_uv = cp.empty((H, W, 2), dtype=cp.float32)",
+                "d_crop = cp.empty((256, 128, 3), dtype=cp.uint8)",
+                "d_nchw = cp.empty((1, 3, 640, 640), dtype=cp.float32)",
+                "d_f16_bits = cp.empty((1, 3, 640, 640), dtype=cp.uint16)",
+                "d_logits = cp.ones((1, 16), dtype=cp.float32)",
+                "d_probs = cp.empty((1, 16), dtype=cp.float32)",
+                "d_depth = cp.linspace(0.5, 10.0, 180 * 320, dtype=cp.float32).reshape(180, 320)",
+                "d_depth_rgb = cp.empty((180, 320, 3), dtype=cp.uint8)",
+                # Pre-compile & warm up all built-in CUDA kernels outside __tv_pipeline_window__
+                "for _kname in ('tv_rgb_to_nv12', 'tv_nv12_to_rgb', 'tv_bilateral_filter', 'tv_sobel_canny_edge', 'tv_perspective_warp', 'tv_optical_flow_gradient', 'tv_roi_crop_bilinear', 'tv_resize_nchw_pack', 'tv_precision_cast_f32_to_f16bits', 'tv_softmax_rows', 'tv_tensor_unpack_hwc', 'tv_depth_colormap'):",
+                "    reg.get_builtin(_kname)",
+                "reg.get_builtin('tv_resize_nchw_pack')(grid_2d(640, 640, 16, 16)[0], (16, 16, 1), (d_rgb_a, d_nchw[0], W, H, 640, 640))",
                 "cp.cuda.Device().synchronize()",
                 "with annotate('__tv_pipeline_window__'):",
             ]
@@ -1327,7 +1593,7 @@ class WorkerRuntime:
                 cuda_code = str(ndata.get("cudaCode") or "").strip()
                 model_path = str(params.get("modelPath") or "").strip()
 
-                if n_cat == "tensorrt" and model_path.endswith(".engine") and os.path.exists(model_path) and self.probe["capabilities"].get("tensorrt"):
+                if (n_cat == "tensorrt" or tpl_id in ("lib-ds-nvinfer", "lib-ds-sgie")) and model_path.endswith(".engine") and os.path.exists(model_path) and self.probe["capabilities"].get("tensorrt"):
                     lines += [
                         f"    with annotate({('TRT::' + n_label)!r}):",
                         "        import tensorrt as trt",
@@ -1344,53 +1610,108 @@ class WorkerRuntime:
                         f"        with streams[{stream_key!r}]:",
                         f"            _ctx.execute_async_v3(streams[{stream_key!r}].ptr)",
                     ]
-                elif n_cat == "source" or "h2d" in tpl_id or "h2d" in n_label.lower():
+                elif n_cat == "source" or "h2d" in tpl_id:
                     lines += [
                         f"    with annotate({('Source::' + n_label)!r}):",
                         f"        with streams[{stream_key!r}]:",
-                        f"            d_u8.set(host_in, stream=streams[{stream_key!r}])",
-                        "            d_f32_a = d_u8.astype(cp.float32) * np.float32(1.0 / 255.0)",
+                        f"            d_rgb_a.set(host_in, stream=streams[{stream_key!r}])",
                     ]
-                elif "d2h" in tpl_id or "d2h" in n_label.lower() or "sink-npy" in tpl_id:
+                elif "d2h" in tpl_id or "sink-npy" in tpl_id or "sink-rtsp" in tpl_id or "ds-enc" in tpl_id:
                     lines += [
                         f"    with annotate({('Sink::' + n_label)!r}):",
                         f"        with streams[{stream_key!r}]:",
-                        f"            host_out = d_f32_a.get(stream=streams[{stream_key!r}])",
+                        f"            _host_out = d_rgb_a.get(stream=streams[{stream_key!r}])",
                     ]
                 elif n_cat == "cuda":
-                    m_fn = re.search(r"__global__\s+void\s+([a-zA-Z_][a-zA-Z0-9_]*)", cuda_code) if cuda_code else None
-                    fn_name = m_fn.group(1) if m_fn else ""
-                    if fn_name and cuda_code:
+                    lines += [f"    with annotate({('CUDA::' + n_label)!r}):", f"        with streams[{stream_key!r}]:"]
+                    if tpl_id == "lib-cuda-cvt":
                         lines += [
-                            f"    with annotate({('CUDA::' + n_label)!r}):",
-                            "        try:",
-                            f"            _mod_{idx_n} = cp.RawModule(code={cuda_code!r}, backend='nvrtc')",
-                            f"            _fn_{idx_n} = _mod_{idx_n}.get_function({fn_name!r})",
-                            f"            with streams[{stream_key!r}]:",
-                            f"                _fn_{idx_n}(((d_f32_a.size + 255) // 256,), (256,), (d_u8, d_u8, 640, 640))",
-                            "        except Exception:",
-                            f"            with streams[{stream_key!r}]:",
-                            "                spatial_kernel((40, 40), (16, 16), (d_f32_a, d_f32_b, 640, 640))",
+                            "            _g, _b = grid_2d(W, H, 16, 16)",
+                            "            reg.get_builtin('tv_rgb_to_nv12')(_g, _b, (d_rgb_a, d_y, d_uv, W, H))",
+                            "            reg.get_builtin('tv_nv12_to_rgb')(_g, _b, (d_y, d_uv, d_rgb_b, W, H))",
+                            "            d_rgb_a, d_rgb_b = d_rgb_b, d_rgb_a",
                         ]
-                    elif "bilateral" in tpl_id or "canny" in tpl_id or "warp" in tpl_id or "filter" in n_label.lower():
+                    elif tpl_id == "lib-cuda-bilateral":
                         lines += [
-                            f"    with annotate({('CUDA::' + n_label)!r}):",
-                            f"        with streams[{stream_key!r}]:",
-                            "            spatial_kernel((40, 40), (16, 16), (d_f32_a, d_f32_b, 640, 640))",
-                            "            d_f32_a, d_f32_b = d_f32_b, d_f32_a",
+                            "            _g, _b = grid_2d(W, H, 16, 16)",
+                            "            reg.get_builtin('tv_bilateral_filter')(_g, _b, (d_rgb_a, d_rgb_b, W, H))",
+                            "            d_rgb_a, d_rgb_b = d_rgb_b, d_rgb_a",
+                        ]
+                    elif tpl_id == "lib-cuda-canny":
+                        lines += [
+                            "            _g, _b = grid_2d(W, H, 16, 16)",
+                            "            reg.get_builtin('tv_sobel_canny_edge')(_g, _b, (d_rgb_a, d_rgb_b, W, H))",
+                            "            d_rgb_a, d_rgb_b = d_rgb_b, d_rgb_a",
+                        ]
+                    elif tpl_id == "lib-cuda-warp":
+                        lines += [
+                            "            _g, _b = grid_2d(W, H, 16, 16)",
+                            "            reg.get_builtin('tv_perspective_warp')(_g, _b, (d_rgb_a, d_rgb_b, W, H))",
+                            "            d_rgb_a, d_rgb_b = d_rgb_b, d_rgb_a",
+                        ]
+                    elif tpl_id == "lib-cuda-nvof":
+                        lines += [
+                            "            _g, _b = grid_2d(W, H, 16, 16)",
+                            "            reg.get_builtin('tv_optical_flow_gradient')(_g, _b, (d_rgb_a, d_rgb_b, d_rgb_b, d_flow_uv, W, H))",
+                        ]
+                    elif tpl_id == "lib-cuda-roi-crop":
+                        lines += [
+                            "            _g, _b = grid_2d(128, 256, 16, 16)",
+                            "            reg.get_builtin('tv_roi_crop_bilinear')(_g, _b, (d_rgb_a, d_crop, W, H, 128, 256, 100, 50, 128, 200))",
+                        ]
+                    elif tpl_id == "lib-cuda-resize":
+                        lines += [
+                            "            _g, _b = grid_2d(640, 640, 16, 16)",
+                            "            reg.get_builtin('tv_resize_nchw_pack')(_g, _b, (d_rgb_a, d_nchw[0], W, H, 640, 640))",
+                        ]
+                    elif tpl_id == "lib-cuda-cast":
+                        lines += [
+                            "            reg.get_builtin('tv_precision_cast_f32_to_f16bits')(((d_nchw.size + 255) // 256,), (256,), (d_nchw, d_f16_bits, d_nchw.size))",
+                        ]
+                    elif tpl_id == "lib-cuda-softmax":
+                        lines += [
+                            "            reg.get_builtin('tv_softmax_rows')((1,), (64,), (d_logits, d_probs, 1, 16))",
+                        ]
+                    elif tpl_id == "lib-cuda-unpack":
+                        lines += [
+                            "            _g, _b = grid_2d(W, H, 16, 16)",
+                            "            reg.get_builtin('tv_tensor_unpack_hwc')(_g, _b, (d_nchw[0], d_rgb_b, W, H))",
+                        ]
+                    elif cuda_code:
+                        lines += [
+                            f"            _custom = reg.get_custom({cuda_code!r})",
+                            "            if _custom is not None:",
+                            "                _cfn, _csig = _custom",
+                            "                _g, _b = grid_2d(W, H, 16, 16)",
+                            "                try:",
+                            "                    _cfn(_g, _b, (d_rgb_a, d_rgb_b, W, H))",
+                            "                except Exception:",
+                            "                    reg.get_builtin('tv_bilateral_filter')(_g, _b, (d_rgb_a, d_rgb_b, W, H))",
                         ]
                     else:
                         lines += [
-                            f"    with annotate({('CUDA::' + n_label)!r}):",
-                            f"        with streams[{stream_key!r}]:",
-                            "            color_kernel(((d_f32_a.size + 255) // 256,), (256,), (d_f32_a, d_f32_b, d_f32_a.size))",
-                            "            d_f32_a, d_f32_b = d_f32_b, d_f32_a",
+                            "            _g, _b = grid_2d(W, H, 16, 16)",
+                            "            reg.get_builtin('tv_bilateral_filter')(_g, _b, (d_rgb_a, d_rgb_b, W, H))",
+                        ]
+                elif n_cat == "tensorrt":
+                    lines += [f"    with annotate({('TRT-Fallback::' + n_label)!r}):", f"        with streams[{stream_key!r}]:"]
+                    if tpl_id == "lib-trt-depth":
+                        lines += [
+                            "            _g, _b = grid_2d(320, 180, 16, 16)",
+                            "            reg.get_builtin('tv_depth_colormap')(_g, _b, (d_depth, d_depth_rgb, np.float32(0.5), np.float32(0.1), 320, 180))",
+                        ]
+                    else:
+                        lines += [
+                            "            _g, _b = grid_2d(640, 640, 16, 16)",
+                            "            reg.get_builtin('tv_resize_nchw_pack')(_g, _b, (d_rgb_a, d_nchw[0], W, H, 640, 640))",
+                            "            reg.get_builtin('tv_softmax_rows')((1,), (64,), (d_logits, d_probs, 1, 16))",
                         ]
                 else:
                     lines += [
                         f"    with annotate({('Stage::' + n_label)!r}):",
                         f"        with streams[{stream_key!r}]:",
-                        "            d_f32_b = d_f32_a * np.float32(0.98) + np.float32(0.01)",
+                        "            _g, _b = grid_2d(W, H, 16, 16)",
+                        "            reg.get_builtin('tv_resize_nchw_pack')(_g, _b, (d_rgb_a, d_nchw[0], W, H, W, H))",
                     ]
 
             lines += [
@@ -1410,6 +1731,16 @@ class WorkerRuntime:
                 sys.executable,
                 str(target_py),
             ]
+            emit(
+                "NSIGHT_PROFILE_PROGRESS",
+                {
+                    "workspaceId": ws_id,
+                    "stage": "capture",
+                    "progress": 32,
+                    "message": "Running nsys profile (--trace=cuda,nvtx,osrt) & exporting SQLite trace...",
+                    "done": False,
+                },
+            )
             emit_log("INFO", "Nsight nsys", f"Starting nsys trace capture for {slug}...")
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
 
@@ -1418,9 +1749,30 @@ class WorkerRuntime:
         if proc.returncode != 0 or not os.path.exists(nsys_rep):
             err = (proc.stderr or proc.stdout or "nsys profile failed").strip()
             emit_log("ERROR", "Nsight nsys", err)
+            emit(
+                "NSIGHT_PROFILE_PROGRESS",
+                {
+                    "workspaceId": ws_id,
+                    "stage": "error",
+                    "progress": 0,
+                    "message": err,
+                    "done": True,
+                    "error": True,
+                },
+            )
             emit("NSIGHT_PROFILE_RESULT", {"requestId": req_id, "success": False, "error": err})
             return
 
+        emit(
+            "NSIGHT_PROFILE_PROGRESS",
+            {
+                "workspaceId": ws_id,
+                "stage": "parse",
+                "progress": 76,
+                "message": f"Parsing CUDA kernels, memcpy & NVTX events from {Path(nsys_rep).name}...",
+                "done": False,
+            },
+        )
         events = self._parse_nsys_sqlite(nsys_sqlite)
         if not events:
             events = self._parse_nsys_csv_fallback(nsys_rep)
@@ -1439,6 +1791,16 @@ class WorkerRuntime:
                 if events
                 else f"nsys report saved ({Path(nsys_rep).name}) but 0 CUDA kernel/memcpy rows were exported"
             ),
+        )
+        emit(
+            "NSIGHT_PROFILE_PROGRESS",
+            {
+                "workspaceId": ws_id,
+                "stage": "finalize",
+                "progress": 90,
+                "message": f"Captured {len(events)} hardware trace events ({round(total_ms, 2)} ms). Saving results...",
+                "done": False,
+            },
         )
         emit(
             "NSIGHT_PROFILE_RESULT",

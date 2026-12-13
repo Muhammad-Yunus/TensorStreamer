@@ -94,6 +94,7 @@ export interface PipelineNodeData extends Record<string, unknown> {
     dynamicShapes?: string;
     calibrationCache?: boolean;
     brokerTopic?: string;
+    webhookUrl?: string;
     rtspBindHost?: string;
     rtspPort?: number;
     rtspMountPath?: string;
@@ -118,15 +119,41 @@ export interface PipelineNodeData extends Record<string, unknown> {
 export interface RtspEgressStatus {
   workspaceId: string;
   active: boolean;
-  backend: 'gst-rtsp-server' | 'unavailable' | 'idle';
+  backend: 'gst-rtsp-server' | 'mediamtx-ffmpeg' | 'mjpeg-http' | 'unavailable' | 'idle';
   bindHost: string;
   port: number;
   mountPath: string;
   rtspUrl: string;
+  publicRtspUrl?: string | null;
+  httpMjpegPath?: string;
   codec: string;
   bitrate: string;
   clientCommand: string;
   message: string;
+}
+
+export interface NsightProfileProgress {
+  workspaceId: string;
+  stage: string;
+  progress: number;
+  message: string;
+  done: boolean;
+  error?: boolean;
+}
+
+export interface NodeDebugSnapshot {
+  nodeId: string;
+  label: string;
+  summary: string;
+  execMs: number;
+  jpegBase64?: string;
+  json?: Record<string, unknown>;
+}
+
+export interface WorkspaceDebugSnapshot {
+  workspaceId: string;
+  frameSeq: number;
+  nodes: Record<string, NodeDebugSnapshot>;
 }
 
 export interface PipelineEdgeData extends Record<string, unknown> {

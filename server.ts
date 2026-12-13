@@ -10,10 +10,12 @@ import {
   extractBearerToken,
   hashPassword,
   issueSessionToken,
+  issueStreamKey,
   requireAuth,
   resolveUserFromToken,
   revokeSessionToken,
   verifyPassword,
+  verifyStreamKey,
   type AuthenticatedRequest,
 } from './server/auth.ts';
 import { parseOnnxBinary } from './server/onnxParser.ts';
@@ -610,6 +612,104 @@ app.post('/api/workspaces/:id/stop', requireAuth, async (req: AuthenticatedReque
   }
 });
 
+app.get('/api/workspaces/:id/stream-key', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const ws = await store.getWorkspace(req.params.id, req.user!.id);
+    if (!ws) {
+      res.status(404).json({ error: 'Workspace not found' });
+      return;
+    }
+    const streamKey = issueStreamKey(req.user!.id, ws.id);
+    res.json({
+      streamKey,
+      mjpegPath: `/api/workspaces/${encodeURIComponent(ws.id)}/egress.mjpeg?streamKey=${encodeURIComponent(streamKey)}`,
+    });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+app.get('/api/workspaces/:id/egress.mjpeg', async (req, res) => {
+  const wsId = String(req.params.id || '');
+  const queryKey = typeof req.query['streamKey'] === 'string' ? req.query['streamKey'] : '';
+  let authorized = verifyStreamKey(queryKey, wsId);
+
+  if (!authorized) {
+    const bearer = extractBearerToken(req);
+    const user = await resolveUserFromToken(bearer);
+    if (user) {
+      const ws = await store.getWorkspace(wsId, user.id);
+      if (ws) authorized = true;
+    }
+  }
+
+  if (!authorized) {
+    res.status(401).json({ error: 'Valid workspace streamKey or Bearer token required.' });
+    return;
+  }
+
+  let started = false;
+  let unsub: (() => void) | null = null;
+  let initialTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const beginHeaders = () => {
+    if (started || res.headersSent) return;
+    started = true;
+    res.status(200);
+    res.setHeader('Content-Type', 'multipart/x-mixed-replace; boundary=frame');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.flushHeaders?.();
+  };
+
+  const writeFrame = (jpg: Buffer) => {
+    if (res.writableEnded || res.destroyed) return;
+    beginHeaders();
+    res.write(
+      `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpg.length}\r\n\r\n`,
+    );
+    res.write(jpg);
+    res.write('\r\n');
+  };
+
+  const cleanup = () => {
+    if (initialTimer) {
+      clearTimeout(initialTimer);
+      initialTimer = null;
+    }
+    if (unsub) {
+      unsub();
+      unsub = null;
+    }
+  };
+
+  req.on('close', cleanup);
+  res.on('close', cleanup);
+
+  const existing = workerManager.getLatestEgressFrame(wsId);
+  unsub = workerManager.subscribeEgressFrames(wsId, (jpg) => {
+    if (initialTimer) {
+      clearTimeout(initialTimer);
+      initialTimer = null;
+    }
+    writeFrame(jpg);
+  });
+
+  if (existing) {
+    writeFrame(existing);
+  } else {
+    initialTimer = setTimeout(() => {
+      if (!started && !res.headersSent) {
+        cleanup();
+        res.status(409).json({
+          error: 'No live frames available yet. Start a pipeline containing a Sink node first.',
+        });
+      }
+    }, 2500);
+  }
+});
+
 app.post('/api/workspaces/:id/profile', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const ws = await store.getWorkspace(req.params.id, req.user!.id);
@@ -626,12 +726,27 @@ app.post('/api/workspaces/:id/profile', requireAuth, async (req: AuthenticatedRe
       validation.executionOrder,
     );
     if (!result.success) {
+      broadcastToClients('NSIGHT_PROFILE_PROGRESS', {
+        workspaceId: ws.id,
+        stage: 'error',
+        progress: 0,
+        message: result.error || 'Nsight profiling failed',
+        done: true,
+        error: true,
+      });
       res.status(409).json(result);
       return;
     }
     let nsysObjectKey: string | null = null;
     if (result.nsysReportPath && fs.existsSync(result.nsysReportPath) && rustfsService.isConfigured()) {
       try {
+        broadcastToClients('NSIGHT_PROFILE_PROGRESS', {
+          workspaceId: ws.id,
+          stage: 'upload',
+          progress: 95,
+          message: `Uploading ${path.basename(result.nsysReportPath)} to RustFS...`,
+          done: false,
+        });
         const key = rustfsService.sanitizeObjectKey(
           `profiles/${ws.slug}`,
           path.basename(result.nsysReportPath),
@@ -671,8 +786,23 @@ app.post('/api/workspaces/:id/profile', requireAuth, async (req: AuthenticatedRe
     });
     store.ingestTelemetry({ streamEvents: result.timeline ?? [] });
     broadcastToClients('TELEMETRY_TICK', store.getTelemetry());
+    broadcastToClients('NSIGHT_PROFILE_PROGRESS', {
+      workspaceId: ws.id,
+      stage: 'done',
+      progress: 100,
+      message: 'Nsight hardware trace complete',
+      done: true,
+    });
     res.json({ profiled: true, run: savedRun });
   } catch (err) {
+    broadcastToClients('NSIGHT_PROFILE_PROGRESS', {
+      workspaceId: req.params.id,
+      stage: 'error',
+      progress: 0,
+      message: (err as Error).message,
+      done: true,
+      error: true,
+    });
     res.status(500).json({ error: (err as Error).message });
   }
 });
